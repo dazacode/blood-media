@@ -1,4 +1,4 @@
-/// `blood-media`: single all-in-one pure-Blood native media CLI (probe, inspect, convert, remux).
+/// `blood-media`: native media CLI (probe, inspect, convert, remux).
 Package {
     name: "blood-media"
     src: "."
@@ -9,6 +9,7 @@ Package {
         Dep { name: "media.core" }
         Dep { name: "media.video" }
         Dep { name: "media.hwaccel" }
+        Dep { name: "media.hwaccel.videotoolbox" }
         Dep { name: "media.color" }
         Dep { name: "media.filter" }
         Dep { name: "media.io" }
@@ -19,4 +20,11 @@ Package {
         Dep { name: "media.pipeline" }
         Dep { name: "media.registry" }
     ]
+    ffi: Ffi {
+        symbols: ["bmedia_vt_*"]
+        macos: Link {
+            c_sources: ["native/session.c"]
+            frameworks: ["VideoToolbox", "CoreVideo", "CoreMedia", "CoreFoundation"]
+        }
+    }
 }

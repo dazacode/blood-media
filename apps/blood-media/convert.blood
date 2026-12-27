@@ -80,6 +80,8 @@ pub struct ConvertArgs {
     pub side_data: media.pipeline.SideDataPolicy = .PreserveBestEffort
     pub init_hw_devices: Vec<media.hwaccel.DeviceSpec> = []
     pub filter_hw_device: str = ""
+    /// An explicit -hwaccel none must stay distinguishable from an omitted flag.
+    pub hwaccel_set: bool = false
     pub hwaccel_fallback: Option<media.hwaccel.FallbackPolicy> = .None
     pub hw_implicit_transfer: bool = true
     pub video_tag: str = ""
@@ -420,6 +422,7 @@ pub fn parse_convert_args(args: [str]) -> ConvertArgs fails { media.core.Error }
         } else if a == "-filter_hw_device" {
             out.filter_hw_device = next_arg_value(args, mut i)?
         } else if a == "-hwaccel" {
+            out.hwaccel_set = true
             pend_hwaccel = media.hwaccel.Backend.parse(next_arg_value(args, mut i)?)?
         } else if a == "-hwaccel_device" {
             pend_hw_dev = next_arg_value(args, mut i)?
@@ -603,10 +606,22 @@ priv fn conv_resolve_stream_codec(
     conv_resolve_stream_codec_hw(sel, kind, out_fmt, out_fmt_name, out_path, is_filtered)?.0
 }
 
+/// The host opts into automatic negotiation only for a real video transcode.
+/// Keep explicit backend requests strict, and leave copies and audio-only jobs alone.
+priv fn conv_auto_video(ca: ConvertArgs, eligible: bool, mac: bool) -> bool {
+    if !mac || !eligible || ca.disable_video || !ca.init_hw_devices.is_empty() ||
+            !ca.filter_complex.is_empty() || !ca.filter_hw_device.is_empty() { return false }
+    for input in ca.inputs {
+        if input.hwaccel.is_concrete() || (ca.hwaccel_set && input.hwaccel is .None) { return false }
+    }
+    true
+}
+
 priv fn conv_build_hw_config(
     ca: ConvertArgs,
     enc_backend: media.hwaccel.Backend,
     allow_emulated: bool,
+    video: bool,
 ) -> (media.pipeline.HwPipelineConfig, bool, media.hwaccel.Backend) {
     let any_explicit = !ca.init_hw_devices.is_empty() || enc_backend.is_concrete()
     let any_req = any_explicit || !(enc_backend is .None)
@@ -634,6 +649,11 @@ priv fn conv_build_hw_config(
     if primary_b is .None && !ca.init_hw_devices.is_empty() {
         primary_b = ca.init_hw_devices[0].backend
     }
+    let auto = !any_explicit && conv_auto_video(ca, video, std.os.target() is .MacOs)
+    if auto {
+        any_req = true
+        dec_b = .Auto
+    }
     let fallback: media.hwaccel.FallbackPolicy = match ca.hwaccel_fallback {
         .Some(fp) => fp
         .None => if any_explicit { .Strict } else { .NextBackendThenCpu }
@@ -642,7 +662,7 @@ priv fn conv_build_hw_config(
         media.pipeline.HwPipelineConfig {
             enabled: true
             decode_backend: dec_b
-            encode_backend: enc_backend
+            encode_backend: if auto { .Auto } else { enc_backend }
             filter_backend: if !ca.filter_hw_device.is_empty() { .Auto } else { dec_b }
             device_selector: dec_dev
             filter_device: ca.filter_hw_device.clone()
@@ -896,7 +916,7 @@ priv fn conv_capture(
                         let eff_codec = codec ?? media.core.CodecId.Unknown
                         let is_ogg_trim = (in_fmt is .Ogg) && (st.codec is .Opus | .Vorbis)
                         if (codec.is_some() || fspec.is_some()) && !(eff_codec is .Flac) && !is_ogg_trim {
-                            let (hw_cfg, hw_req, primary_b) = conv_build_hw_config(ca, if is_v { hw_enc_b } else { .None }, allow_emulated)
+                            let (hw_cfg, hw_req, primary_b) = conv_build_hw_config(ca, if is_v { hw_enc_b } else { .None }, allow_emulated, is_v)
                             let spec = media.pipeline.OutputStreamSpec {
                                 input_index: 0u32
                                 stream_index: pairs[0].1
@@ -1030,7 +1050,7 @@ priv fn conv_capture(
             let has_vid_tx = !(pix_fmt is .Unknown) || ca.width > 0 || ca.height > 0 || ca.fps.is_positive()
             let sel = conv_select_codec_value(ca.codecs, 0, .Video, 0)
             let (codec, hw_enc_b) = conv_resolve_stream_codec_hw(sel, .Video, out_fmt, ca.output_format, ca.output_path, fspec.is_some() || has_vid_tx)?
-            let (hw_cfg, hw_req, primary_b) = conv_build_hw_config(ca, hw_enc_b, allow_emulated)
+            let (hw_cfg, hw_req, primary_b) = conv_build_hw_config(ca, hw_enc_b, allow_emulated, false)
             let spec0 = media.pipeline.OutputStreamSpec {
                 input_index: 0u32
                 stream_index: 0u32
@@ -1111,6 +1131,7 @@ priv fn conv_capture(
     let vid_seen: u64 = 0
     let aud_seen: u64 = 0
     let sub_seen: u64 = 0
+    let transcode_video = false
     let any_enc_backend: media.hwaccel.Backend = .None
 
     if ca.maps.is_empty() {
@@ -1139,6 +1160,7 @@ priv fn conv_capture(
             let has_tx = (is_v && has_vid_tx) || (is_a && has_aud_tx)
             let sel = conv_select_codec_value(ca.codecs, out_idx, st.kind, k_idx)
             let (codec, hw_enc_b) = conv_resolve_stream_codec_hw(sel, st.kind, out_fmt, ca.output_format, ca.output_path, fspec.is_some() || has_tx)?
+            if is_v && codec.is_some() { transcode_video = true }
             if is_v && !(hw_enc_b is .None) && (any_enc_backend is .None) { any_enc_backend = hw_enc_b }
             out_specs.push(media.pipeline.OutputStreamSpec {
                 input_index: p.0
@@ -1179,6 +1201,7 @@ priv fn conv_capture(
                     let out_idx = out_specs.len()
                     let sel = conv_select_codec_value(ca.codecs, out_idx, pad_kind, k_idx)
                     let (codec, hw_enc_b) = conv_resolve_stream_codec_hw(sel, pad_kind, out_fmt, ca.output_format, ca.output_path, true)?
+                    if is_v && codec.is_some() { transcode_video = true }
                     if is_v && !(hw_enc_b is .None) && (any_enc_backend is .None) { any_enc_backend = hw_enc_b }
                     out_specs.push(media.pipeline.OutputStreamSpec {
                         codec
@@ -1232,6 +1255,7 @@ priv fn conv_capture(
                         let has_tx = (is_v && has_vid_tx) || (is_a && has_aud_tx)
                         let sel = conv_select_codec_value(ca.codecs, out_idx, st.kind, k_idx)
                         let (codec, hw_enc_b) = conv_resolve_stream_codec_hw(sel, st.kind, out_fmt, ca.output_format, ca.output_path, fspec.is_some() || has_tx)?
+                        if is_v && codec.is_some() { transcode_video = true }
                         if is_v && !(hw_enc_b is .None) && (any_enc_backend is .None) { any_enc_backend = hw_enc_b }
                         out_specs.push(media.pipeline.OutputStreamSpec {
                             input_index: p.0
@@ -1272,7 +1296,9 @@ priv fn conv_capture(
         }
     }
 
-    let (hw_cfg, hw_req, primary_b) = conv_build_hw_config(ca, any_enc_backend, allow_emulated)
+    let (hw_cfg, hw_req, primary_b) = conv_build_hw_config(
+        ca, any_enc_backend, allow_emulated, transcode_video,
+    )
     let cfg = media.pipeline.TranscodeConfig {
         inputs: move input_specs
         output_format: out_fmt

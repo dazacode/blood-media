@@ -2,6 +2,21 @@
 
 `blood-media agent` accepts structured jobs. It calls the same native probe and conversion code as the interactive CLI. No shell, FFmpeg executable or network service is required.
 
+## Read the guide from the executable
+
+The guide is available offline in the installed binary. Use `blood-media docs` for a text index or `blood-media agent docs` for JSON. Each operation page includes the live schema and a job accepted by the planner.
+
+```sh
+blood-media docs start
+blood-media docs search crop
+blood-media agent docs video
+blood-media agent docs batch
+blood-media agent docs errors
+blood-media agent docs hardware
+```
+
+Read `topics[].topic` from the index or search results. Fetch the matching topic and pass its `example` object or array directly to `agent plan`. Use `--text` or `--json` as the final argument to choose the output format. Unknown topics return exit 2. Searches without matches return an empty list.
+
 ## Discover, plan, run
 
 ```sh
@@ -62,14 +77,14 @@ Times accept seconds or a timestamp such as `"01:23.500"`. Each time must be wit
 
 ### Apple Silicon
 
-Check the actual machine before selecting an accelerated encoder. Use [the macOS build](HWACCEL.md#apple-silicon-on-macos) for both commands.
+The [standard CLI on macOS](HWACCEL.md#apple-silicon-on-macos) tries VideoToolbox by default and falls back independently for unsupported decode and encode sessions. Check the actual machine before requiring hardware.
 
 ```sh
-blood-media-macos hwaccels --codec h264 --json
-blood-media-macos agent run '{"op":"video","input":"clip.mp4","output":"edit.mp4","decode":"videotoolbox","video_codec":"h264_videotoolbox","mute":true}'
+blood-media hwaccels --codec h264 --json
+blood-media agent run '{"op":"video","input":"clip.mp4","output":"edit.mp4","video_codec":"h264","mute":true}'
 ```
 
-Check decode and encode separately. Explicit hardware requests can fail with `unsupported`. For a software retry use `"decode":"none"` and `"video_codec":"h264"`. When acceleration is requested the conversion report includes `video_decode` and `video_encode` for the active backends.
+Check decode and encode separately. Require hardware by specifying `"decode":"videotoolbox"` and `"video_codec":"h264_videotoolbox"`. Explicit hardware requests can fail with `unsupported`. For a software retry use `"decode":"none"` and `"video_codec":"h264"`. When acceleration is requested the conversion report includes `video_decode` and `video_encode` for the active backends.
 
 ## Results and file handling
 

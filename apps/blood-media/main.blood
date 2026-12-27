@@ -5,8 +5,17 @@ priv const MAX_CLI_FILE_BYTES: u64 = 268_435_456
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
+        if std.os.target() is .MacOs {
+            let state = media.hwaccel.videotoolbox.State.new_shared()
+            defer media.hwaccel.videotoolbox.State.release(move state)
+            provide { std.tasks.PoolTasks, Native, Bridge, media.hwaccel.Accelerator.None, media.hwaccel.videotoolbox.Apple(state) } {
+                defer media.hwaccel.videotoolbox.State.close_sessions(state)
+                provide { media.hwaccel.Accelerator.Guarded(media.hwaccel.ResourceLimits.default(), media.core.Limits.default()) } {
+                    return macos_cli()
+                }
+            }
+        }
         provide { std.tasks.PoolTasks } {
-            // Single swap point for linking opt-in native `pkg/media/hwaccel/<backend>/` layers.
             provide { media.hwaccel.Accelerator.None } {
                 run_with_accelerator()
             }
@@ -82,6 +91,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.task
     }
     let cmd = args[head_idx]
     let rest: [str] = args[head_idx + 1..args.len()]
+    if cmd == "docs" { return cmd_docs(rest, false)? }
     if cmd == "agent" {
         return cmd_agent(rest)?
     }
@@ -269,7 +279,8 @@ priv fn print_help() needs { std.sys.Stdio } fails { media.core.Error } {
           blood-media -i <in> [ffmpeg-options] <out>
 
         Commands:
-          agent tools|plan|run [JSON|-|@file]   Discover, preview, or execute structured media jobs
+          docs [topic|search TEXT] [--json]      Browse built-in guides, options and examples
+          agent tools|docs|plan|run              Discover, preview or run JSON jobs from stdin, JSON or @file
           convert -i <in> [options] <out>        Transcode/convert media (also invoked directly with -i)
           probe [--json] <file>                  Detect container and inspect headers
           remux -i <in> -o <out> [options]       Remux streams losslessly (with -map, -bsf, --side-data)
@@ -290,6 +301,9 @@ priv fn print_help() needs { std.sys.Stdio } fails { media.core.Error } {
           help                                   Show this message
         """
     )?
+    if std.os.target() is .MacOs {
+        write_stdout("\n\n  macOS uses VideoToolbox automatically when available. Use -hwaccel none before -i for software.\n  hwaccels --codecs | --codec NAME [--json]  Check support by codec and direction\n  bench-videotoolbox [--codec NAME|all]      Compare software with Apple hardware\n")?
+    } else { write_stdout("\n")? }
 }
 
 priv fn print_summary() needs { std.sys.Stdio } fails { media.core.Error } {

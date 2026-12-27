@@ -60,7 +60,7 @@ priv fn agent_dispatch(args: [str]) -> AgentReply needs { std.sys.Fs, std.sys.St
         return AgentReply { status: 0, json: agent_catalog() }
     }
     if args.len() > 2 || (args[0] != "run" && args[0] != "plan") {
-        fail agent_invalid("", "Use agent tools, agent plan [JSON|-|@file] or agent run [JSON|-|@file].")
+        fail agent_invalid("", "Use agent docs, agent tools, agent plan [JSON|-|@file] or agent run [JSON|-|@file].")
     }
     let data = agent_input(args[1..args.len()])?
     let jobs = agent_plan(data)?
@@ -104,6 +104,9 @@ priv fn agent_dispatch(args: [str]) -> AgentReply needs { std.sys.Fs, std.sys.St
                         if r.report.hardware is .Some(hw) {
                             w.field_str("video_decode", if hw.decode.is_hardware { hw.decode.active.name() } else { "cpu" })
                             w.field_str("video_encode", if hw.encode.is_hardware { hw.encode.active.name() } else { "cpu" })
+                        } else if (j.op == "video" || j.op == "frame") && r.report.encoded > 0 {
+                            w.field_str("video_decode", "cpu")
+                            w.field_str("video_encode", "cpu")
                         }
                     } else {
                         w.field_raw("media", r.probe) catch { std.json.Bad { .. } =>
@@ -127,6 +130,10 @@ priv fn agent_dispatch(args: [str]) -> AgentReply needs { std.sys.Fs, std.sys.St
 }
 
 priv fn cmd_agent(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, media.hwaccel.Accelerator } fails { media.core.Error } {
+    if !args.is_empty() && (args[0] == "docs" ||
+            (args.len() > 1 && (args[0] == "help" || args[0] == "--help"))) {
+        return cmd_docs(args[1..args.len()], true)?
+    }
     let reply = agent_dispatch(args) catch { e => agent_reject(e) }
     write_stdout(reply.json)?
     write_stdout("\n")?

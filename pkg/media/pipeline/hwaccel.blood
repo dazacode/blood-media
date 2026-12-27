@@ -1728,6 +1728,14 @@ pub fn transcode_with_handler_and_hw<H: media.filter.Handler>(
         }
     }
     defer rt.close()
+    // Keep edits, mapped audio and packet copies in the normal CPU-frame graph.
+    // Explicit surface pipelines retain their transfer policy and zero-copy path.
+    let native_graph = (config.hw.decode_backend is .Auto || config.hw.encode_backend is .Auto)
+        && config.hw.fallback.allows_cpu()
+    if native_graph && config.hw.frame_policy is .DownloadCpu && config.filter_complex.is_none() {
+        let (bytes, stats) = tc_transcode_with_runtime(config, mut handler, mut rt)?
+        return (move bytes, stats, rt.report.clone())
+    }
     let single_video = config.inputs.len() == 1
         && config.output_streams.len() <= 1
         && config.maps.is_empty()
@@ -1809,6 +1817,12 @@ priv fn hw_stream_video(
     let src_vp = match src_stream.params { .Video(vp) => vp, _ => media.core.VideoParams {} }
     let fps = if spec.fps.is_positive() { spec.fps } else if src_vp.frame_rate.is_positive() { src_vp.frame_rate } else { TC_DEFAULT_FPS }
     let frame_tb = fps.invert()?
+    let ss_val = tc_opt_or(spec.start_time_us, config.start_time_us) ?? 0
+    let dur_opt = tc_opt_or(spec.duration_us, config.duration_us)
+    let end_us: Option<i64> = match dur_opt {
+        .Some(d) => .Some(tc_sat_add_i64(if ss_val > 0 { ss_val } else { 0 }, if d < 0 { 0 } else { d }))
+        .None => .None
+    }
     let dec = VideoDecoderSession.open(
         mut rt, src_stream, config.hw.decode_backend, config.hw.device_selector,
         config.hw.extra_hw_frames, media.video.DecodeConfig { limits: limits.clone() }, config.hw.fallback,
@@ -1852,7 +1866,16 @@ priv fn hw_stream_video(
             defer media.hwaccel.release_frame_list(filtered)
             for i in 0..filtered.len() {
                 if spec.max_frames is .Some(mf) && stats.frames_encoded >= mf { eof = true; break }
-                let item = filtered[i]
+                let item: media.hwaccel.VideoFrameData = if filtered[i] is .Cpu(vf) {
+                    let .Some(adapted) = tcs_prepare_video_frame(
+                        vf.clone(), src_stream, spec, dst_codec, frame_tb, ss_val, end_us,
+                        stats.frames_encoded.to_i64(), mut eof, limits,
+                    )? else {
+                        if eof { break }
+                        continue
+                    }
+                    .Cpu(move adapted)
+                } else { filtered[i].clone() }
                 if enc_opt.is_none() {
                     let (fw, fh, ff, fc, fsar) = hw_frame_dims(item)
                     let ecfg = media.video.EncodeConfig {
@@ -1896,12 +1919,13 @@ priv fn hw_stream_video(
                 let init_header: Result<(), media.core.Error> = try {
                     if !header_written {
                         let (fw, fh, ff, fc, fsar) = hw_frame_dims(item)
+                        let raw_tag = enc.codec_tag()
                         let out_stream = media.core.StreamInfo {
                             index: 0u32
                             id: src_stream.id
                             kind: .Video
                             codec: dst_codec
-                            codec_tag: enc.codec_tag()
+                            codec_tag: if raw_tag != 0 && (config.output_format is .Avi) { cd_swap_u32(raw_tag) } else { raw_tag }
                             bit_rate: spec.bitrate
                             language: src_stream.language.clone()
                             is_default: src_stream.is_default
@@ -1918,9 +1942,14 @@ priv fn hw_stream_video(
                             tags: if config.copy_tags && caps.supports_tags { src_stream.tags.clone() } else { [] }
                             side_data: src_stream.side_data.clone()
                         }
+                        let side = filter_side_data_for_target(out_stream.side_data, caps, config.side_data_policy)?
+                        out_stream.side_data = move side.0
+                        stats.side_data_preserved += side.1
+                        tc_add_dropped(mut stats, side.2)
                         dst_tb = tc_choose_time_base(.Unknown, config.output_format, out_stream)
                         out_stream.time_base = dst_tb
-                        let ch = BsfChain.init(out_stream, spec.bsfs, limits)?
+                        let ch = BsfChain.init_for_container(out_stream, spec.bsfs, config.output_format, limits)?
+                        if ch.output_extradata() is .Some(ed) { out_stream.extradata = move ed }
                         let out_info = tcs_build_out_info(in_info, config.output_format, caps, config.copy_tags, config.metadata, move out_stream, limits)?
                         muxer.write_header(out_info)?
                         header_written = true

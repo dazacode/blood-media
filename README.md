@@ -54,6 +54,8 @@ blood build media.cabi --emit staticlib -o build/libblood_media.a
 Use the CLI from a tool runner with JSON on stdin or pass a local job file. The same native pipeline handles regular CLI commands and agent requests.
 
 ```sh
+./build/blood-media docs video
+./build/blood-media agent docs search sample_rate
 ./build/blood-media agent tools
 ./build/blood-media agent plan '{"op":"video","input":"clip.mp4","output":"short.mp4","start":2,"duration":5,"video_codec":"h264"}'
 ./build/blood-media agent run '{"op":"image","input":"photo.png","output":"preview.jpg","size":"640x480"}'
@@ -83,20 +85,20 @@ The CLI currently selects one audio stream. Segment filenames accept one `%d` or
 
 ## Apple Silicon on macOS
 
-Build the [optional VideoToolbox CLI](docs/HWACCEL.md#apple-silicon-on-macos) for H.264, HEVC (including alpha), ProRes, Motion JPEG, AV1 and VP9 acceleration. It uses Apple's system frameworks and the same transcode pipeline as the portable CLI.
+The standard `blood-media` build on macOS automatically uses [VideoToolbox](docs/HWACCEL.md#apple-silicon-on-macos) for supported video operations. Check each Mac’s decode and encode support with the same executable.
 
 ```sh
 mkdir -p build
-blood build blood_media_macos.main -o build/blood-media-macos
-./build/blood-media-macos hwaccels --codecs
-./build/blood-media-macos hwaccels --codec av1 --json
-./build/blood-media-macos hwaccels --codec prores
-./build/blood-media-macos -hwaccel videotoolbox -i input.mp4 -c:v hevc_videotoolbox output.mp4
-./build/blood-media-macos -i input.y4m -c:v prores_videotoolbox -profile:v hq output.mov
-./build/blood-media-macos bench-videotoolbox --codec all
+./build/blood-media hwaccels --codecs
+./build/blood-media hwaccels --codec av1 --json
+./build/blood-media hwaccels --codec prores
+./build/blood-media -i input.mp4 -c:v hevc output.mp4
+./build/blood-media -hwaccel none -i input.mp4 -c:v hevc software.mp4
+./build/blood-media -i input.y4m -c:v prores_videotoolbox -profile:v hq output.mov
+./build/blood-media bench-videotoolbox --codec all
 ```
 
-Each Mac reports decode and encode support separately, down to individual ProRes profiles. AV1 and VP9 are decode-only in this adapter. Plain codec names select software. Explicit VideoToolbox requests require hardware unless you pass `--hwaccel-fallback cpu`. The benchmark times both backends and compares the decoded pixels. See the [supported formats and benchmark method](docs/HWACCEL.md#apple-silicon-on-macos).
+Each Mac reports decode and encode support separately, down to individual ProRes profiles. AV1 and VP9 are decode-only in this adapter. Plain codec names allow automatic hardware selection with CPU fallback. Explicit VideoToolbox requests require hardware unless you pass `--hwaccel-fallback cpu`. The benchmark times both backends and compares the decoded pixels. See the [supported formats and benchmark method](docs/HWACCEL.md#apple-silicon-on-macos).
 
 ## Documentation
 

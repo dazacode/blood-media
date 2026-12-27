@@ -1,5 +1,6 @@
-namespace blood_media_macos
+namespace blood_media
 
+/// Only main’s macOS branch can provide this service. The manifest links the Apple frameworks on that target.
 priv extern service Native {
     fn probe(codec: u32) -> u32 = "bmedia_vt_probe"
     fn encoder(codec: u32, w: u32, h: u32, fps_num: u32, fps_den: u32, gop: u32, bitrate: u64, quality: u32, layout: u32) -> u64 = "bmedia_vt_encoder"
@@ -22,31 +23,20 @@ priv layer Bridge: media.hwaccel.videotoolbox.Driver needs { Native } {
     fn close(id: u64) { Native.close(id) }
 }
 
-pub fn main() -> u8 {
-    let state = media.hwaccel.videotoolbox.State.new_shared()
-    defer media.hwaccel.videotoolbox.State.release(move state)
-    provide { std.sys.Host } {
-        provide { std.tasks.PoolTasks, Native, Bridge, media.hwaccel.Accelerator.None, media.hwaccel.videotoolbox.Apple(state) } {
-            defer media.hwaccel.videotoolbox.State.close_sessions(state)
-            provide { media.hwaccel.Accelerator.Guarded(media.hwaccel.ResourceLimits.default(), media.core.Limits.default()) } {
-                let args = std.os.args()
-                if args.len() == 1 && args[0] == "bench-videotoolbox" {
-                    benchmark("")
-                } else if args.len() == 3 && args[0] == "bench-videotoolbox" && args[1] == "--codec" {
-                    benchmark(args[2])
-                } else if args.len() >= 2 && args[0] == "hwaccels" &&
-                          (args[1] == "--codecs" || args[1] == "--codec" ||
-                           (args[1] == "--json" && args.len() > 2 && (args[2] == "--codecs" || args[2] == "--codec"))) {
-                    show_codecs(args)
-                } else {
-                    let status = blood_media.run_with_accelerator()
-                    if args.len() == 1 && (args[0] == "--help" || args[0] == "help" || args[0] == "-h") {
-                        std.sys.Stdio.eprintln("  hwaccels --codecs | --codec NAME [--json]  Query VideoToolbox by codec and direction")
-                        std.sys.Stdio.eprintln("  bench-videotoolbox [--codec NAME|all]      Compare software with Apple hardware")
-                    }
-                    status
-                }
-            }
-        }
+priv fn macos_cli() -> u8 needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks,
+    media.hwaccel.Accelerator, media.hwaccel.videotoolbox.Driver,
+} {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "bench-videotoolbox" {
+        benchmark("")
+    } else if args.len() == 3 && args[0] == "bench-videotoolbox" && args[1] == "--codec" {
+        benchmark(args[2])
+    } else if args.len() >= 2 && args[0] == "hwaccels" &&
+              (args[1] == "--codecs" || args[1] == "--codec" ||
+               (args[1] == "--json" && args.len() > 2 && (args[2] == "--codecs" || args[2] == "--codec"))) {
+        show_codecs(args)
+    } else {
+        run_with_accelerator()
     }
 }

@@ -1,6 +1,6 @@
 /// Query native subtypes even when the portable pipeline has no representation
 /// for their pixels (e.g. a ProRes RAW sensor plane or a depth map).
-namespace blood_media_macos
+namespace blood_media
 
 priv fn yes(bits: u32, mask: u32) -> str {
     if bits & mask != 0 { "yes" } else { "no " }
@@ -18,7 +18,7 @@ priv fn show_codecs(args: [str]) -> u8 needs { std.sys.Stdio, media.hwaccel.vide
             filter = std.text.ascii_lower_str(args[i])
             if filter.is_empty() { return 2 }
         } else if opt != "--codecs" {
-            std.sys.Stdio.eprintln("usage: blood-media-macos hwaccels --codecs | --codec <name|fourcc> [--json]")
+            std.sys.Stdio.eprintln("usage: blood-media hwaccels --codecs | --codec <name|fourcc> [--json]")
             return 2
         }
         i += 1

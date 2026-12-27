@@ -96,7 +96,7 @@ priv fn agent_fields(tool: AgentTool) -> Vec<AgentField> {
             "sample_rate" => AgentField { name: key.clone(), flag: "-ar", kind: "integer", minimum: 1, maximum: 768000, description: "Audio sample rate in Hz." }
             "channels" => AgentField { name: key.clone(), flag: "-ac", kind: "integer", minimum: 1, maximum: 64, description: "Output channel count." }
             "audio_bitrate" => AgentField { name: key.clone(), flag: "-b:a", description: "Encoder bitrate, e.g. 128k." }
-            "decode" => AgentField { name: key.clone(), flag: "-hwaccel", description: "Input acceleration. Use auto, none or videotoolbox." }
+            "decode" => AgentField { name: key.clone(), flag: "-hwaccel", description: "macOS tries hardware by default. Use auto for discovery, none for a CPU job, or videotoolbox to require hardware decoding." }
             _ => continue
         }
         fields.push(move f)
@@ -113,55 +113,61 @@ priv fn agent_catalog() -> str {
     w.field_str("paths", "Use local paths in the caller's working directory. Existing outputs require overwrite=true. Each output is published independently.")
     w.field_u64("max_request_bytes", AGENT_MAX_BYTES)
     w.field_u64("max_jobs", AGENT_MAX_JOBS)
+    w.field_str("docs", "agent docs [TOPIC] or agent docs search TEXT returns the built-in guide, recipes and error handling.")
     w.key("tools")
     w.begin_array()
     for tool in agent_tools() {
-        let fields = agent_fields(tool)
         w.begin_object()
-        w.field_str("name", tool.name)
-        w.field_str("description", tool.description)
-        w.key("input_schema")
-        w.begin_object()
-        w.field_str("type", "object")
-        w.field_bool("additionalProperties", false)
-        w.key("required")
-        w.begin_array()
-        for f in fields { if f.required { w.str(f.name) } }
-        w.end_array()
-        w.key("properties")
-        w.begin_object()
-        for f in fields {
-            w.key(f.name)
-            w.begin_object()
-            w.field_str("description", f.description)
-            if f.kind == "time" || f.kind == "rate" {
-                w.key("type")
-                w.begin_array()
-                w.str("string")
-                w.str("number")
-                w.end_array()
-                w.field_u64(if f.name == "start" { "minimum" } else { "exclusiveMinimum" }, 0)
-                w.field_u64("maximum", if f.kind == "time" { 86_400 } else { 1000 })
-            } else {
-                w.field_str("type", f.kind)
-                if f.kind == "integer" {
-                    w.field_u64("minimum", f.minimum)
-                    w.field_u64("maximum", f.maximum)
-                }
-            }
-            if f.name == "op" { w.field_str("const", tool.name) }
-            if f.kind == "string" || f.kind == "time" || f.kind == "rate" {
-                w.field_u64("minLength", 1)
-                w.field_u64("maxLength", AGENT_MAX_TEXT)
-            }
-            w.end_object()
-        }
-        w.end_object()
-        w.end_object()
-        w.field_raw("example", tool.example) catch { std.json.Bad { .. } => w.field_null("example") }
+        agent_write_tool(mut w, tool)
         w.end_object()
     }
     w.end_array()
     w.end_object()
     w.finish()
+}
+
+priv fn agent_write_tool(mut w: std.json.Writer, tool: AgentTool) {
+    let fields = agent_fields(tool)
+    w.field_str("name", tool.name)
+    w.field_str("description", tool.description)
+    w.key("input_schema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.field_bool("additionalProperties", false)
+    w.key("required")
+    w.begin_array()
+    for f in fields { if f.required { w.str(f.name) } }
+    w.end_array()
+    w.key("properties")
+    w.begin_object()
+    for f in fields {
+        w.key(f.name)
+        w.begin_object()
+        w.field_str("description", f.description)
+        if !f.flag.is_empty() { w.field_str("x-cli-flag", f.flag) }
+        if f.kind == "time" || f.kind == "rate" {
+            w.key("type")
+            w.begin_array()
+            w.str("string")
+            w.str("number")
+            w.end_array()
+            w.field_u64(if f.name == "start" { "minimum" } else { "exclusiveMinimum" }, 0)
+            w.field_u64("maximum", if f.kind == "time" { 86_400 } else { 1000 })
+        } else {
+            w.field_str("type", f.kind)
+            if f.kind == "integer" {
+                w.field_u64("minimum", f.minimum)
+                w.field_u64("maximum", f.maximum)
+            }
+        }
+        if f.name == "op" { w.field_str("const", tool.name) }
+        if f.kind == "string" || f.kind == "time" || f.kind == "rate" {
+            w.field_u64("minLength", 1)
+            w.field_u64("maxLength", AGENT_MAX_TEXT)
+        }
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    w.field_raw("example", tool.example) catch { std.json.Bad { .. } => w.field_null("example") }
 }

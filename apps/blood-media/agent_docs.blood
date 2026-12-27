@@ -1,0 +1,200 @@
+/// Offline guides. Operation schemas, field descriptions and examples come from the planner's catalog.
+namespace blood_media
+
+priv struct Guide {
+    topic: str
+    title: str
+    body: str
+    example: str = ""
+}
+
+priv fn agent_guides() -> Vec<Guide> {
+    let pages: Vec<Guide> = [
+        Guide {
+            topic: "start"
+            title: "Inspect a file, preview a job and run it"
+            body: """
+                Get one job template with blood-media agent docs video or list all operations with blood-media docs.
+                Run blood-media agent tools to discover names and input_schema for tool calling.
+                Send a JSON job on stdin, as one argument, or in a file with @job.json.
+                Use agent plan @job.json to validate without opening media or writing files.
+                Use agent run @job.json to execute and read one JSON document on stdout.
+                Start with probe. Check results[0].media.streams for codec_name, dimensions and sample rate.
+                Use separate argv entries. Never pass a returned plan to a shell for evaluation.
+                Use local file paths. Create destination directories first. Existing outputs require overwrite=true.
+                """
+            example: r#"{"op":"probe","input":"clip.mp4"}"#
+        }
+        Guide {
+            topic: "batch"
+            title: "Chain jobs in an ordered JSON array"
+            body: """
+                Validate the whole batch with agent plan @jobs.json, then submit it to agent run @jobs.json.
+                Send 1 to ${AGENT_MAX_JOBS} jobs within ${AGENT_MAX_BYTES} bytes. IDs and output paths must be unique.
+                Jobs run in order. Reuse each output path verbatim as the next input or audio_input.
+                A failed writer blocks its dependents. Independent jobs continue and completed files remain.
+                """
+            example: r#"[{"id":"cut","op":"video","input":"clip.mp4","output":"short.mp4","duration":5,"video_codec":"h264","mute":true},{"op":"frame","input":"short.mp4","start":1,"output":"thumb.png"},{"op":"probe","input":"short.mp4"}]"#
+        }
+        Guide {
+            topic: "filters"
+            title: "Crop, rotate, change fps and adjust volume"
+            body: """
+                Use one comma-separated chain in video_filter or audio_filter. Run blood-media filters --implemented for names.
+                Set fps in its own field, for example 24 or "30000/1001". Supply size as WIDTHxHEIGHT.
+                Filters require re-encoding the affected track. Remove copy from that track's codec.
+                """
+            example: r#"[{"op":"video","input":"clip.mp4","output":"portrait.mp4","video_filter":"crop=320:180:0:0,transpose=1","video_codec":"h264","mute":true},{"op":"audio","input":"sound.wav","output":"quiet.wav","audio_filter":"volume=-6dB"}]"#
+        }
+        Guide {
+            topic: "hardware"
+            title: "Check VideoToolbox support on macOS or force software"
+            body: """
+                The standard macOS CLI tries VideoToolbox automatically for eligible video jobs. Other systems use software.
+                Run blood-media hwaccels --codecs --json or blood-media hwaccels --codec h264 --json on the target Mac.
+                Check adapter.decode and adapter.encode separately. A particular profile or session can still be unavailable.
+                A plain codec such as h264 permits automatic selection. Use decode=none for CPU mode.
+                Explicit videotoolbox and h264_videotoolbox requests require hardware. Check video_decode and video_encode in the run result.
+                """
+            example: r#"{"op":"video","input":"clip.mp4","output":"edit.mp4","video_codec":"h264"}"#
+        }
+        Guide {
+            topic: "errors"
+            title: "Read exit codes and recover from failed jobs"
+            body: """
+                Always parse stdout. Exit 0 means success. Exit 2 means validation failed before any job ran. Check index, error.field and error.message.
+                Exit 1 means at least one job failed. Check each results[i].ok and results[i].error.code before retrying.
+                output_exists    Choose a new path or explicitly authorize replacement with overwrite=true.
+                dependency_failed    Fix the earlier failed writer, then retry its dependent jobs.
+                not_found    Check the local input, selected stream and output directory.
+                empty_output    Probe the duration and move the start time earlier.
+                unsupported    Check the codec and container. For a CPU retry use decode=none and a plain encoder name.
+                """
+        }
+    ]
+    for t in agent_tools() {
+        let notes = match t.name {
+            "probe" => "Read results[0].media.format and .media.streams before choosing codecs. No output file is created."
+            "video" => "Use start and duration for a cut, size to resize, fps to change cadence and mute to remove audio. Select an encoder for edits. Times accept seconds or timestamps such as 01:23.500."
+            "frame" => "Extract a thumbnail at a start time inside the clip. The output extension chooses the still format. Use image to edit an existing still."
+            "image" => "Choose a destination such as preview.jpg or preview.png. Use quality for JPEG and video_filter for crop or rotation."
+            "audio" => "Extract audio for transcription. For speech recognition, choose a WAV output, sample_rate=16000 and channels=1. Use audio_codec=copy only when the container accepts the original, unfiltered audio."
+            "mux" => "Replace a soundtrack by supplying audio_input. Use video_codec=copy to preserve the video. Select an audio encoder compatible with the output."
+            "remux" => "Use stream copy for a container change. Choose video or audio for filtering or transcoding. The destination must support the original streams."
+            _ => ""
+        }
+        pages.push(Guide { topic: t.name.clone(), title: t.description.clone(), body: notes })
+    }
+    move pages
+}
+
+priv fn guide_match(p: Guide, query: str) -> bool {
+    if query.is_empty() { return true }
+    let content = "${p.topic} ${p.title} ${p.body} ${p.example}"
+    for t in agent_tools() {
+        if t.name != p.topic { continue }
+        for f in agent_fields(t) { content.push(" ${f.name} ${f.flag} ${f.description}") }
+        content.push(t.example)
+    }
+    let normalized = std.text.ascii_lower_str(content)
+    for term in query.split(" ") {
+        if !term.is_empty() && !normalized.contains(term) { return false }
+    }
+    true
+}
+
+priv fn guide_detail(page: Guide, json: bool) -> str {
+    let out = "${page.topic} — ${page.title}\n\n${page.body}\n"
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.field_str("topic", page.topic)
+    w.field_str("title", page.title)
+    w.field_str("guide", page.body)
+    let example = page.example.clone()
+    for tool in agent_tools() {
+        if tool.name != page.topic { continue }
+        if json {
+            agent_write_tool(mut w, tool)
+        } else {
+            out.push("\nFields\n")
+            for f in agent_fields(tool) {
+                let req = if f.required { "required" } else { "optional" }
+                let flag = if f.flag.is_empty() { "" } else { "  ${f.flag}" }
+                let kind = match f.kind {
+                    "integer" => "integer ${f.minimum}..${f.maximum}"
+                    "time" => "seconds or timestamp"
+                    "rate" => "number or ratio"
+                    _ => f.kind.clone()
+                }
+                out.push("  ${f.name} (${kind}, ${req})${flag}  ${f.description}\n")
+            }
+            example = tool.example.clone()
+        }
+    }
+    if !page.example.is_empty() {
+        w.field_raw("example", page.example) catch { std.json.Bad { .. } => w.field_null("example") }
+    }
+    if !example.is_empty() {
+        out.push("\nPreview\n  blood-media agent plan '${example}'\n")
+        out.push("\nRun\n  blood-media agent run '${example}'\n")
+    }
+    w.end_object()
+    if json { w.finish() } else { move out }
+}
+
+priv fn guide_read(args: [str], default_json: bool) -> str fails { AgentIssue } {
+    let json = default_json
+    let n = args.len()
+    if n > 0 && (args[n - 1] == "--json" || args[n - 1] == "--text") {
+        json = args[n - 1] == "--json"
+        n -= 1
+    }
+    let search = n >= 1 && args[0] == "search"
+    if (search && n != 2) || (!search && n > 1) {
+        fail agent_invalid("topic", "Use docs [TOPIC | search TEXT] [--json|--text].")
+    }
+    let key = if n == 0 { "" } else { std.text.ascii_lower_str(args[n - 1].trim()) }
+    if n > 0 && (key.is_empty() || key.len() > 256) {
+        fail agent_invalid("topic", "Supply a topic or search phrase of 1 to 256 bytes.")
+    }
+    let pages = agent_guides()
+    if !search && !key.is_empty() && key != "--help" && key != "-h" {
+        for p in pages { if p.topic == key { return guide_detail(p, json) } }
+        fail agent_invalid("topic", "Unknown topic. List topics with blood-media docs or try docs search TEXT.")
+    }
+    let usage = "Read blood-media docs start for a first job. Use blood-media docs TOPIC for text or blood-media agent docs TOPIC for JSON. Search with docs search TEXT."
+    let out = "Media jobs for agents\n${usage}\n\n"
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.field_str("usage", usage)
+    if search { w.field_str("query", key) }
+    w.key("topics")
+    w.begin_array()
+    let found = false
+    for p in pages {
+        if search && !guide_match(p, key) { continue }
+        found = true
+        out.push("  ${p.topic}   ${p.title}\n")
+        w.begin_object()
+        w.field_str("topic", p.topic)
+        w.field_str("title", p.title)
+        w.end_object()
+    }
+    if !found { out.push("No matching topics. Try audio, crop, sample_rate or videotoolbox.\n") }
+    w.end_array()
+    w.end_object()
+    if json { w.finish() } else { move out }
+}
+
+priv fn cmd_docs(args: [str], as_json: bool) -> u8 needs { std.sys.Stdio } fails { media.core.Error } {
+    let result = guide_read(args, as_json) catch { e => {
+        write_stdout(agent_reject(e).json)?
+        write_stdout("\n")?
+        return 2
+    } }
+    write_stdout(result)?
+    write_stdout("\n")?
+    0
+}

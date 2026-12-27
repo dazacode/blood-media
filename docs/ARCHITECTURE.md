@@ -87,7 +87,7 @@ flowchart TD
 | 1 — Orchestration | `media.filter`, `media.pipeline`, `media.registry` | `[]` | None |
 | 2 — Blood facade | `media` | `[]` | None |
 | 2 — C11 / WASM ABI | `media.cabi` | `[]` | Export-only `Ffi { symbols: ["bmedia_*"] }` |
-| 2 — CLI | `apps/blood-media` | `[.Fs, .Stdio, .Env, .Clock, .Scheduler]` | None |
+| 2 — CLI | `apps/blood-media` | `[.Fs, .Stdio, .Env, .Clock, .Scheduler]` | macOS only, `bmedia_vt_*` system framework bindings |
 
 **Why `caps: []` everywhere in core?**
 - Deterministic unit tests and fuzzing with zero filesystem or network access.
@@ -133,9 +133,9 @@ Every parser/decoder takes a `media.core.Limits` (`default()` or `strict()`):
 - Caller-owned buffers and opaque handles (future: `bmedia_demuxer_*`, `bmedia_decoder_*`, `bmedia_pipeline_*`).
 - `blood build media.cabi --emit cdylib --emit-header include/generated/blood_media.h` emits the C11 header automatically (use `--rt-prefix bmedia_rt_` when linking multiple Blood libraries into one host process).
 
-## Optional future hardware acceleration
+## Hardware acceleration
 
-The pure-Blood hardware-acceleration service contract, backend/memory/interop catalog, `Accelerator.None` / `Accelerator.Guarded` layers, and opt-in `Accelerator.Emulated` test layer live in `media.hwaccel` (`pkg/media/hwaccel/`, `caps: []`, zero `unsafe`, zero FFI), wired into `media.filter`, `media.pipeline`, `media.cabi` (additive discovery/parsing exports with 0 `wasm32` host imports), and `apps/blood-media` (`provide { Accelerator.None }`). The opt-in Apple Silicon CLI supplies the `media.hwaccel.videotoolbox` layer and owns the system framework calls in `apps/blood-media-macos`. See [Hardware acceleration](HWACCEL.md).
+The pure-Blood hardware-acceleration service contract, backend/memory/interop catalog, `Accelerator.None` / `Accelerator.Guarded` layers, and opt-in `Accelerator.Emulated` test layer live in `media.hwaccel` (`pkg/media/hwaccel/`, `caps: []`, zero `unsafe`, zero FFI), wired into `media.filter`, `media.pipeline`, `media.cabi` (additive discovery/parsing exports with 0 `wasm32` host imports), and `apps/blood-media`. The CLI selects `media.hwaccel.videotoolbox` on macOS and `Accelerator.None` elsewhere. Only the macOS CLI links the system framework bindings in `apps/blood-media/native`. See [Hardware acceleration](HWACCEL.md).
 
 ## Package registry split (zero merge conflicts)
 

@@ -1,5 +1,5 @@
 /// Local end-to-end comparison with no disk I/O or external codec dependencies.
-namespace blood_media_macos
+namespace blood_media
 
 priv const FRAMES: u64 = 30
 priv const WIDTH: u64 = 1280

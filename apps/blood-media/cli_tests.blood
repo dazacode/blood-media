@@ -340,15 +340,15 @@ test "parse_convert_args parses FFmpeg hardware acceleration flags and rejects i
 
 test "conv_build_hw_config defaults strict for explicit backend and fallback for auto" {
     let ca_exp = parse_convert_args(["-hwaccel", "vaapi", "-i", "in.y4m", "out.y4m"])?
-    let (h1, r1, b1) = conv_build_hw_config(ca_exp, .None, false)
+    let (h1, r1, b1) = conv_build_hw_config(ca_exp, .None, false, true)
     assert r1 && (h1.fallback is .Strict) && (b1 is .Vaapi)
 
     let ca_auto = parse_convert_args(["-hwaccel", "auto", "-i", "in.y4m", "out.y4m"])?
-    let (h2, r2, _) = conv_build_hw_config(ca_auto, .None, false)
+    let (h2, r2, _) = conv_build_hw_config(ca_auto, .None, false, true)
     assert r2 && (h2.fallback is .NextBackendThenCpu)
 
     let ca_suf = parse_convert_args(["-i", "in.y4m", "-c:v", "h264_videotoolbox", "out.mp4"])?
-    let (h3, r3, b3) = conv_build_hw_config(ca_suf, .VideoToolbox, false)
+    let (h3, r3, b3) = conv_build_hw_config(ca_suf, .VideoToolbox, false, true)
     assert r3 && (h3.fallback is .Strict) && (b3 is .VideoToolbox)
 }
 
@@ -399,4 +399,26 @@ test "parse_convert_args parses live HLS TS and fMP4 options" {
     assert (try parse_convert_args(["-i", "a.ts", "-hls_time", "0", "out.m3u8"])) is .Err(.InvalidArgument)
     assert (try parse_convert_args(["-i", "a.ts", "-hls_segment_type", "bogus", "out.m3u8"])) is .Err(.InvalidArgument)
     assert (try parse_convert_args(["-i", "a.ts", "-hls_flags", "bogus", "out.m3u8"])) is .Err(.InvalidArgument)
+}
+
+test "macOS auto negotiation preserves software overrides, copies and strict requests" {
+    let job = parse_convert_args(["-i", "source.mov", "-c:v", "h264", "out.mp4"])?
+    assert conv_auto_video(job, true, true)
+    assert !conv_auto_video(job, true, false)
+    assert !conv_auto_video(job, false, true)
+    let (hw, requested, _) = conv_build_hw_config(job, .None, false, true)
+    if std.os.target() is .MacOs {
+        assert requested && (hw.decode_backend is .Auto) && (hw.encode_backend is .Auto)
+        assert hw.fallback.allows_cpu()
+    } else { assert !requested && !hw.enabled }
+    let cpu = parse_convert_args(["-hwaccel", "none", "-i", "source.mov", "-c:v", "h264", "out.mp4"])?
+    assert !conv_auto_video(cpu, true, true)
+    let (disabled, wanted, _) = conv_build_hw_config(cpu, .None, false, true)
+    assert !wanted && !disabled.enabled
+    let strict = parse_convert_args(["-hwaccel", "videotoolbox", "-i", "v.mov", "out.mp4"])?
+    assert !conv_auto_video(strict, true, true)
+    let (required, active, _) = conv_build_hw_config(strict, .None, false, true)
+    assert active && (required.fallback is .Strict) && (required.decode_backend is .VideoToolbox)
+    let audio = parse_convert_args(["-i", "v.mov", "-vn", "track.wav"])?
+    assert !conv_auto_video(audio, true, true)
 }

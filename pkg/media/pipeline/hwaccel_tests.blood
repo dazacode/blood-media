@@ -285,3 +285,55 @@ test "transcode_stream_with_hw runs zero-copy over Memory Source/Sink" {
     }
     assert media.hwaccel.EmulatedState.stats(st).live_handles() == 0
 }
+
+test "automatic video sessions share the edit graph and release resources" {
+    let input = hwt_sample_y4m(2)
+    let hw = HwPipelineConfig {
+        enabled: true
+        // Use the Apple preference order even when CI runs on Linux.
+        target_os: .MacOs
+        decode_backend: .Auto
+        encode_backend: .Auto
+        allow_emulated: true
+    }
+    let cfg = TranscodeConfig {
+        inputs: [InputSpec { data: input.clone(), format: .Y4m }]
+        output_format: .Y4m
+        output_streams: [OutputStreamSpec { codec: .Some(.RawVideo), width: 4, height: 4 }]
+        duration_us: .Some(40_000)
+        hw: hw.clone()
+    }
+    let (ref_bytes, ref_stats) = transcode(hw_clear_config(cfg))?
+    assert ref_stats.frames_encoded == 1
+    let st = media.hwaccel.EmulatedState.new_shared(media.hwaccel.EmulatedConfig {
+        backend: .VideoToolbox
+        codecs: [.RawVideo]
+        output_memory: .Cpu
+    })
+    defer media.hwaccel.EmulatedState.release(move st)
+    let bridge = media.hwaccel.EmulatedBridge.new_shared()
+    defer media.hwaccel.EmulatedBridge.release(move bridge)
+    provide { media.hwaccel.Accelerator.None } {
+        let (sw, _, sw_rep) = transcode_with_hw(cfg)?
+        assert sw == ref_bytes && !sw_rep.decode.is_hardware && !sw_rep.encode.is_hardware
+        provide { media.hwaccel.Accelerator.Emulated(st, bridge) } {
+            let (accelerated, stats, rep) = transcode_with_hw(cfg)?
+            assert accelerated == ref_bytes && stats.frames_encoded == 1
+            assert rep.decode.is_hardware && rep.encode.is_hardware
+            // The bounded streaming path must honor the same resize and output window.
+            let stream = StreamTranscodeConfig {
+                input_format: .Y4m
+                output_format: .Y4m
+                spec: OutputStreamSpec { codec: .Some(.RawVideo), width: 4, height: 4 }
+                duration_us: .Some(40_000)
+                hw: hw.clone()
+            }
+            provide { media.io.Source.Memory(input.clone()), media.io.Sink.Memory(.None) } {
+                let (counts, active) = transcode_stream_with_hw(stream)?
+                assert counts.frames_encoded == 1 && active.encode.is_hardware
+                assert media.io.Sink.MemoryControl.take_bytes() == ref_bytes
+            }
+        }
+    }
+    assert media.hwaccel.EmulatedState.stats(st).live_handles() == 0
+}

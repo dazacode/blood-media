@@ -122,6 +122,51 @@ priv struct TcsRawY4mOut {
     priv fmt: media.core.PixelFormat
 }
 
+/// Apply the output time window and geometry once, before either encoder opens.
+priv fn tcs_prepare_video_frame(
+    move vf: media.core.VideoFrame,
+    base_stream: media.core.StreamInfo,
+    spec: OutputStreamSpec,
+    dst_codec: media.core.CodecId,
+    frame_tb: media.core.Rational,
+    ss_us: i64,
+    end_us: Option<i64>,
+    frame_idx: i64,
+    mut stop: bool,
+    limits: media.core.Limits,
+) -> Option<media.core.VideoFrame> fails { media.core.Error } {
+    let ts_tb = if vf.timing.time_base.is_positive() { vf.timing.time_base } else { base_stream.time_base }
+    let had_pts = vf.timing.pts.is_some()
+    if tc_ts_us_opt(vf.timing.pts, ts_tb, frame_tb)? is .Some(pu) {
+        if ss_us > 0 && pu < ss_us { return .None }
+        if end_us is .Some(eu) && pu >= eu {
+            stop = true
+            return .None
+        }
+    }
+    let adapted = tc_adapt_video_frame(move vf, dst_codec, spec.width, spec.height, spec.pixel_format, limits)?
+    if spec.gop_size.is_some() && frame_idx > 0 && (base_stream.codec is .RawVideo) {
+        adapted.keyframe = false
+        adapted.picture_type = .None
+    }
+    if !had_pts {
+        adapted.timing.pts = .Some(frame_idx)
+        adapted.timing.dts = .Some(frame_idx)
+        adapted.timing.duration = .Some(1)
+        adapted.timing.time_base = frame_tb
+    } else {
+        if !adapted.timing.time_base.is_positive() {
+            adapted.timing.time_base = if base_stream.time_base.is_positive() { base_stream.time_base } else { frame_tb }
+        }
+        if ss_us > 0 && adapted.timing.time_base.is_positive() {
+            let shift = media.core.rescale_ts(ss_us, TC_TB_US, adapted.timing.time_base, .NearHalfUp)?
+            if adapted.timing.pts is .Some(v) { adapted.timing.pts = .Some(tc_sat_sub_i64(v, shift)) }
+            if adapted.timing.dts is .Some(v) { adapted.timing.dts = .Some(tc_sat_sub_i64(v, shift)) }
+        }
+    }
+    .Some(move adapted)
+}
+
 priv fn tcs_video_handle_frame(
     move vf: media.core.VideoFrame,
     base_stream: media.core.StreamInfo,
@@ -150,35 +195,9 @@ priv fn tcs_video_handle_frame(
         stop = true
         return
     }
-    let ts_tb = if vf.timing.time_base.is_positive() { vf.timing.time_base } else { base_stream.time_base }
-    let had_pts = vf.timing.pts.is_some()
-    if tc_ts_us_opt(vf.timing.pts, ts_tb, frame_tb)? is .Some(pu) {
-        if ss_us > 0 && pu < ss_us { return }
-        if end_us is .Some(eu) && pu >= eu {
-            stop = true
-            return
-        }
-    }
-    let adapted = tc_adapt_video_frame(move vf, dst_codec, spec.width, spec.height, spec.pixel_format, limits)?
-    if spec.gop_size.is_some() && frame_idx > 0 && (base_stream.codec is .RawVideo) {
-        adapted.keyframe = false
-        adapted.picture_type = .None
-    }
-    if !had_pts {
-        adapted.timing.pts = .Some(frame_idx)
-        adapted.timing.dts = .Some(frame_idx)
-        adapted.timing.duration = .Some(1)
-        adapted.timing.time_base = frame_tb
-    } else {
-        if !adapted.timing.time_base.is_positive() {
-            adapted.timing.time_base = if base_stream.time_base.is_positive() { base_stream.time_base } else { frame_tb }
-        }
-        if ss_us > 0 && adapted.timing.time_base.is_positive() {
-            let shift = media.core.rescale_ts(ss_us, TC_TB_US, adapted.timing.time_base, .NearHalfUp)?
-            if adapted.timing.pts is .Some(v) { adapted.timing.pts = .Some(tc_sat_sub_i64(v, shift)) }
-            if adapted.timing.dts is .Some(v) { adapted.timing.dts = .Some(tc_sat_sub_i64(v, shift)) }
-        }
-    }
+    let .Some(adapted) = tcs_prepare_video_frame(
+        move vf, base_stream, spec, dst_codec, frame_tb, ss_us, end_us, frame_idx, mut stop, limits,
+    )? else { return }
     if enc_opt.is_none() {
         let rc: media.video.RateControl = match spec.qp {
             .Some(q) => .ConstantQp { qp: q }

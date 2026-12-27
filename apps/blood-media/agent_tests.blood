@@ -193,3 +193,32 @@ test "fuzz agent JSON and option lowering stay bounded" (seed: u64, mut random: 
     let planned = (try agent_jobs("${cfg}${n}x${h}\"}")) is .Ok(_)
     assert planned == (allowed && n > 0 && h > 0)
 }
+
+test "offline docs reuse tool schemas and every documented example can be planned" {
+    let index = std.json.Value.parse(guide_read([], true)?)?
+    assert index.get("topics")?.len() == agent_guides().len()
+    for page in agent_guides() {
+        let doc = std.json.Value.parse(guide_read([page.topic.clone()], true)?)?
+        let plain = guide_read([page.topic.clone(), "--text"], true)?
+        assert plain.contains(page.title)
+        if doc.get_view("example") is .Some(ex) {
+            let planned = agent_jobs(ex.encode())?
+            assert !planned.is_empty()
+        }
+    }
+    let search = std.json.Value.parse(guide_read(["search", "Sample_Rate"], true)?)?
+    assert search.get("topics")?.len() > 0
+    let matches = std.json.Value.parse(guide_read(["search", "EXTRACT channels"], true)?)?.get("topics")?
+    assert matches.len() == 1 && matches.at(0)?.get("topic")?.as_str() == .Some("audio")
+    assert (try guide_read(["search", "   "], true)) is .Err(_)
+    let huge = "x"
+    for _ in 0..10 { huge.push(huge.clone()) }
+    assert (try guide_read(["search", huge], true)) is .Err(_)
+    assert (try guide_read(["search"], true)) is .Err(_)
+    assert (try guide_read(["unknown"], true)) is .Err(_)
+    for tool in agent_tools() {
+        let doc = std.json.Value.parse(guide_read([tool.name.clone()], true)?)?
+        assert doc.get("input_schema")?.get("properties")?.len() == agent_fields(tool).len()
+        assert doc.get("example")?.get("op")?.as_str() == .Some(tool.name.clone())
+    }
+}

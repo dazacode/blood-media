@@ -1,22 +1,23 @@
 # Hardware Acceleration Architecture (`media.hwaccel`)
 
-The portable CLI and libraries use the pure-Blood `media.hwaccel.Accelerator` contract with `caps: []`. The default provider is `Accelerator.None`. The static catalog describes target APIs and default memory types. Use live device discovery for the current executable. `Accelerator.Emulated` is a test provider only.
+The standard CLI uses the `media.hwaccel.Accelerator` service. On macOS the CLI supplies Apple’s VideoToolbox provider. Other CLI targets use the CPU provider. The pure-Blood libraries retain `caps: []` and the static catalog stays independent of live device discovery. `Accelerator.Emulated` is for tests.
 
 ## Apple Silicon on macOS
 
-The opt-in `blood_media_macos.main` executable queries VideoToolbox on the current Mac for each codec and operation. Build natively on arm64 macOS with the Xcode Command Line Tools and Blood 0.0.23. The executable links VideoToolbox, CoreMedia, CoreVideo and CoreFoundation. The portable CLI, C ABI and WebAssembly builds keep their existing dependencies.
+Build the standard `blood_media.main` entry point on macOS with the Xcode Command Line Tools. Blood links VideoToolbox, CoreMedia, CoreVideo and CoreFoundation only for the macOS CLI. Other operating systems and the C ABI and WebAssembly library targets retain their existing dependencies.
 
 ```sh
 mkdir -p build
-blood build blood_media_macos.main --release --opt 3 --lto off -o build/blood-media-macos
-B=./build/blood-media-macos
+blood build blood_media.main --release --opt 3 --lto off -o build/blood-media
+B=./build/blood-media
 "$B" hwaccels --codecs
 "$B" hwaccels --codec av1 --json
 "$B" hwaccels --codec prores
 "$B" hwaccels --codec apch
 
-# CPU encode, hardware encode, hardware decode, and hardware transcode
-"$B" -i input.y4m -c:v h264 cpu.mp4
+# Automatic selection, forced CPU, and explicit hardware requests
+"$B" -i input.mp4 -c:v h264 -c:a copy auto.mp4
+"$B" -hwaccel none -i input.y4m -c:v h264 cpu.mp4
 "$B" -i input.y4m -c:v h264_videotoolbox apple.mp4
 "$B" -hwaccel videotoolbox -i apple.mp4 -c:v rawvideo decoded.y4m
 "$B" -hwaccel videotoolbox -i apple.mp4 -c:v hevc_videotoolbox output.mp4
@@ -25,7 +26,9 @@ B=./build/blood-media-macos
 "$B" -i alpha.y4m -vf format=yuva420p -c:v hevc_videotoolbox transparent.mov
 ```
 
-Use `-hwaccel videotoolbox` before `-i` for decoding and the `_videotoolbox` suffix for encoding. Plain codec names select CPU encoding. At the default log level, the CLI prints the active backend for each video stage. An explicit request fails when the requested session cannot open. To allow software fallback at selection or open, pass `--hwaccel-fallback cpu`. A failure after the session starts stops the conversion. The CLI does not replay a partly consumed stream.
+The CLI tries hardware decode and encode independently for normal video conversions, including mapped audio tracks, trims and resizes. An ordinary encoder name such as `h264` or `hevc` permits acceleration. If the requested direction, profile or frame format is unavailable when opening the session, the CLI uses software when a compatible codec is implemented. Audio remains on the CPU. Stream copy and remuxing bypass codecs.
+
+Use `-hwaccel none` before `-i` to disable automatic acceleration. Use `-hwaccel videotoolbox` for explicit decoding or the `_videotoolbox` suffix for explicit encoding. Explicit requests are strict by default. Pass `--hwaccel-fallback cpu` to allow software when the requested session cannot open. At the default log level the CLI reports the active backend per video stage. The agent CLI reports `video_decode` and `video_encode` in JSON. Run `blood-media docs hardware` for examples.
 
 ### Check the current Mac
 
@@ -48,11 +51,11 @@ Use `-hwaccel videotoolbox` before `-i` for decoding and the `_videotoolbox` suf
 
 Use even dimensions from 16 through 4096 on each axis. The provider in `pkg/media/hwaccel/videotoolbox/` validates limits, codec headers, input planes and session lifetimes. A packet must yield one frame in submission order. Use CPU decoding for B-frame reordering, interlaced material, in-band parameter changes or Annex B. For H.264 and HEVC the MP4 muxer gets its configuration record from the first encoded sample. Average bitrate and constant quality map to the corresponding encoder properties. ProRes selects quality by profile.
 
-The pipeline exchanges CPU planes with the system bindings in `apps/blood-media-macos/native/session.c`. The default is progressive, 8-bit, video-range 4:2:0. Motion JPEG decodes to full range. ProRes encoding also accepts 10-bit 4:2:2 planar input. The decoder downloads 8-bit 4:2:0, including a separate alpha plane for HEVC with alpha and ProRes 4444/4444 XQ. Only these alpha-capable encoders accept `yuva420p`. For a Y4M export with transparency, request `-vf format=yuva444p`. Use software for 10-bit output, HDR or other unsupported formats. The host copies CPU planes to and from CoreVideo pixel buffers, including when both stages use VideoToolbox.
+The pipeline exchanges CPU planes with the system bindings in `apps/blood-media/native/session.c`. The default is progressive, 8-bit, video-range 4:2:0. Motion JPEG decodes to full range. ProRes encoding also accepts 10-bit 4:2:2 planar input. The decoder downloads 8-bit 4:2:0, including a separate alpha plane for HEVC with alpha and ProRes 4444/4444 XQ. Only these alpha-capable encoders accept `yuva420p`. For a Y4M export with transparency, request `-vf format=yuva444p`. Use software for 10-bit output, HDR or other unsupported formats. The host copies CPU planes to and from CoreVideo pixel buffers, including when both stages use VideoToolbox.
 
 ### Reproducing the software comparison
 
-Run `./build/blood-media-macos bench-videotoolbox` for H.264 and HEVC. Add `--codec av1`, `--codec vp9`, `--codec mjpeg`, `--codec prores` or `--codec all` to select other paths. The benchmark checks the local direction mask and skips unsupported hardware. It never counts CPU fallback as hardware.
+Run `./build/blood-media bench-videotoolbox` for H.264 and HEVC. Add `--codec av1`, `--codec vp9`, `--codec mjpeg`, `--codec prores` or `--codec all` to select other paths. The benchmark checks the local direction mask and skips unsupported hardware. It never counts CPU fallback as hardware.
 
 The benchmark generates 30 moving 1280×720 frames at 30 fps, warms each path once and reports the median of three in-memory transcodes. Both encoders receive the same frames. ProRes Standard uses a 10-bit 4:2:2 version of the pattern. The other tests use 8-bit 4:2:0. H.264 and HEVC request 3 Mb/s and a 60-frame keyframe interval. The other codecs use their default quality settings. Timings include session setup, copies, demux, drain and mux. They exclude fixture generation and disk I/O.
 
@@ -90,8 +93,8 @@ The next table compares each encoder's output against the original pattern. File
 
 ```mermaid
 flowchart LR
-    cli["apps/blood-media<br/>provide { Accelerator.None }"]
-    drv["apps/blood-media-macos<br/>VideoToolbox host + Apple layer"]
+    cli["apps/blood-media<br/>CPU provider on other targets"]
+    drv["apps/blood-media<br/>macOS VideoToolbox + Apple layer"]
     guard["Accelerator.Guarded<br/>(ResourceLimits + Limits)"]
     svc["media.hwaccel.Accelerator<br/>(caps: [], default None)"]
     flt["media.filter.negotiate<br/>(MemoryKind, HwUpload/Download/Map)"]

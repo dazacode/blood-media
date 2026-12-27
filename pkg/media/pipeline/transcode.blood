@@ -526,6 +526,19 @@ pub fn transcode_with_handler<H: media.filter.Handler>(
     mut handler: H,
 ) -> (Vec<u8>, TranscodeStats) fails { media.core.Error } {
     tc_check_hw_disabled_or_fallback(config)?
+    let rt = HwRuntime.empty(HwPipelineConfig.disabled())
+    provide { media.hwaccel.Accelerator.None } {
+        tc_transcode_with_runtime(config, mut handler, mut rt)?
+    }
+}
+
+/// Keep the normal per-stream mapping, trim, filter, adaptation and mux stages
+/// when only the video decoder or encoder runs on an accelerator.
+priv fn tc_transcode_with_runtime<H: media.filter.Handler>(
+    config: TranscodeConfig,
+    mut handler: H,
+    mut rt: HwRuntime,
+) -> (Vec<u8>, TranscodeStats) needs { media.hwaccel.Accelerator } fails { media.core.Error } {
     let limits = config.limits.clone()
     if config.inputs.is_empty() {
         fail .InvalidArgument
@@ -552,7 +565,7 @@ pub fn transcode_with_handler<H: media.filter.Handler>(
 
     // Single still-image output shortcut (png/jpg/gif/bmp/pnm/qoi).
     if is_image_container(config.output_format) {
-        return tc_run_image_output(mut opened, infos, config, mut handler, mut stats, limits)?
+        return tc_run_image_output(mut rt, mut opened, infos, config, mut handler, mut stats, limits)?
     }
 
     if !can_mux(config.output_format) {
@@ -717,6 +730,7 @@ pub fn transcode_with_handler<H: media.filter.Handler>(
                 }
             }
             tc_encode_filtered_frames(
+                mut rt,
                 move frames,
                 base_stream,
                 spec,
@@ -764,6 +778,7 @@ pub fn transcode_with_handler<H: media.filter.Handler>(
                 .None => tc_default_codec_for_stream(src_stream.kind, out_fmt)?
             }
             tc_transcode_stream(
+                mut rt,
                 src_stream,
                 input_formats[ii],
                 input_packets[ii],
@@ -1192,13 +1207,14 @@ priv fn tc_filter_and_shift_input_packets(
 // --- Single-image output path ---
 
 priv fn tc_run_image_output<H: media.filter.Handler>(
+    mut rt: HwRuntime,
     mut opened: Vec<TcOpenInput>,
     infos: [media.container.Info],
     config: TranscodeConfig,
     mut handler: H,
     mut stats: TranscodeStats,
     limits: media.core.Limits,
-) -> (Vec<u8>, TranscodeStats) fails { media.core.Error } {
+) -> (Vec<u8>, TranscodeStats) needs { media.hwaccel.Accelerator } fails { media.core.Error } {
     if config.filter_complex is .Some(fc_s) && !fc_s.trim().is_empty() {
         fail .Unsupported
     }
@@ -1283,7 +1299,8 @@ priv fn tc_run_image_output<H: media.filter.Handler>(
             mut read_bytes,
             limits,
         )?
-        let dec = AnyVideoDecoder.from_stream(src_stream, media.video.DecodeConfig { limits: limits.clone() })?
+        let dec = tc_video_decoder(mut rt, src_stream, limits)?
+        defer dec.close()
         for p in move pkts {
             if p.stream_index.to_u64() != si { continue }
             let frames = dec.decode_packet(p)?
@@ -1544,10 +1561,14 @@ priv fn tc_encode_filtered_frames_par(
     }
     let kind = if base_stream.kind is .Image { media.core.MediaKind.Video } else { base_stream.kind }
     if std.tasks.Tasks.width() <= 1 || !(kind is .Audio) || !(dst_codec is .Flac) {
-        return tc_encode_filtered_frames(
-            move frames, base_stream, spec, out_idx, out_fmt, caps, policy,
-            ss_out, dur_out, mut stats, mut total_bytes, limits,
-        )?
+        let rt = HwRuntime.empty(HwPipelineConfig.disabled())
+        provide { media.hwaccel.Accelerator.None } {
+            return tc_encode_filtered_frames(
+                mut rt,
+                move frames, base_stream, spec, out_idx, out_fmt, caps, policy,
+                ss_out, dur_out, mut stats, mut total_bytes, limits,
+            )?
+        }
     }
     let ss_val = ss_out ?? 0
     let end_us: Option<i64> = match dur_out {
@@ -1835,7 +1856,67 @@ priv fn tc_default_codec_for_stream(kind: media.core.MediaKind, out_fmt: media.c
     }
 }
 
+priv fn tc_close_encoder(mut enc_opt: Option<VideoEncoderSession>) needs { media.hwaccel.Accelerator } {
+    if move std.mem.replace(mut enc_opt, .None) is .Some(enc) { enc.close() }
+}
+
+/// Frame extraction and transcode use the same per-codec, per-device decision.
+priv fn tc_video_decoder(
+    mut rt: HwRuntime,
+    src_stream: media.core.StreamInfo,
+    limits: media.core.Limits,
+) -> VideoDecoderSession needs { media.hwaccel.Accelerator } fails { media.core.Error } {
+    let dec_backend = rt.config.decode_backend
+    let dec = VideoDecoderSession.open(
+        mut rt, src_stream, dec_backend, rt.config.device_selector, rt.config.extra_hw_frames,
+        media.video.DecodeConfig { limits: limits.clone() }, rt.config.fallback,
+    )?
+    rt.report.decode = StageDecision {
+        requested: dec_backend
+        active: dec.backend()
+        is_hardware: dec.is_hardware()
+        device_name: dec.device_name()
+        fallback_reason: dec.fallback_reason()
+    }
+    rt.report.framing_bsf = dec.bsf_name.clone()
+    move dec
+}
+
+/// Download into the same bounded CPU frame list used by the native filter graph.
+priv fn tc_decode_session(
+    mut rt: HwRuntime,
+    src_stream: media.core.StreamInfo,
+    packets: [media.core.Packet],
+    index: u32,
+    mut stats: TranscodeStats,
+    limits: media.core.Limits,
+) -> Vec<media.core.Frame> needs { media.hwaccel.Accelerator } fails { media.core.Error } {
+    let dec = tc_video_decoder(mut rt, src_stream, limits)?
+    defer dec.close()
+    let decoded: Vec<media.core.Frame> = []
+    let bytes: u64 = 0
+    for i in 0..=packets.len() {
+        let batch = if i == packets.len() {
+            dec.flush()?
+        } else {
+            if packets[i].stream_index != index { continue }
+            dec.decode_packet(packets[i])?
+        }
+        for frame in move batch {
+            if decoded.len() >= limits.max_index_entries { fail .LimitExceeded }
+            let item = media.core.Frame.Video(move frame)
+            let size = tc_frame_bytes(item, limits.max_output_bytes)?
+            bytes = checked_add_limit_u64(bytes, size, limits.max_output_bytes)?
+            decoded.push(move item)
+            stats.frames_decoded += 1
+        }
+    }
+    rt.report.downloads += dec.downloads
+    move decoded
+}
+
 priv fn tc_transcode_stream<H: media.filter.Handler>(
+    mut rt: HwRuntime,
     src_stream: media.core.StreamInfo,
     src_format: media.core.ContainerId,
     all_pkts: [media.core.Packet],
@@ -1852,8 +1933,13 @@ priv fn tc_transcode_stream<H: media.filter.Handler>(
     mut stats: TranscodeStats,
     mut total_bytes: u64,
     limits: media.core.Limits,
-) -> (media.core.StreamInfo, Vec<media.core.Packet>, media.core.Rational, i64) fails { media.core.Error } {
-    let (dec_kind, decoded) = tc_decode_stream_frames(src_stream, src_format, all_pkts, spec.stream_index, mut stats, limits)?
+) -> (media.core.StreamInfo, Vec<media.core.Packet>, media.core.Rational, i64) needs { media.hwaccel.Accelerator } fails { media.core.Error } {
+    let (dec_kind, decoded) = if (src_stream.kind is .Video) && !(rt.config.decode_backend is .None) {
+        let frames = tc_decode_session(mut rt, src_stream, all_pkts, spec.stream_index, mut stats, limits)?
+        (media.core.MediaKind.Video, move frames)
+    } else {
+        tc_decode_stream_frames(src_stream, src_format, all_pkts, spec.stream_index, mut stats, limits)?
+    }
 
     // Run per-stream filter graph if configured.
     let filtered = match spec.filter_spec {
@@ -1867,6 +1953,7 @@ priv fn tc_transcode_stream<H: media.filter.Handler>(
         base.tags = []
     }
     tc_encode_filtered_frames(
+        mut rt,
         move filtered,
         base,
         eff_spec,
@@ -1948,6 +2035,7 @@ priv fn tc_decode_stream_frames(
 }
 
 priv fn tc_encode_filtered_frames(
+    mut rt: HwRuntime,
     move frames: Vec<media.core.Frame>,
     base_stream: media.core.StreamInfo,
     spec: OutputStreamSpec,
@@ -1960,7 +2048,7 @@ priv fn tc_encode_filtered_frames(
     mut stats: TranscodeStats,
     mut total_bytes: u64,
     limits: media.core.Limits,
-) -> (media.core.StreamInfo, Vec<media.core.Packet>, media.core.Rational, i64) fails { media.core.Error } {
+) -> (media.core.StreamInfo, Vec<media.core.Packet>, media.core.Rational, i64) needs { media.hwaccel.Accelerator } fails { media.core.Error } {
     let dst_codec = match spec.codec {
         .Some(c) => c
         .None => tc_default_codec_for_stream(base_stream.kind, out_fmt)?
@@ -1974,6 +2062,7 @@ priv fn tc_encode_filtered_frames(
 
     match kind {
         .Video => tc_encode_video_frames(
+            mut rt,
             move frames, base_stream, spec, dst_codec, out_idx, out_fmt, caps, policy,
             ss_val, end_us, mut stats, mut total_bytes, limits,
         )?
@@ -1990,6 +2079,7 @@ priv fn tc_encode_filtered_frames(
 }
 
 priv fn tc_encode_video_frames(
+    mut rt: HwRuntime,
     move frames: Vec<media.core.Frame>,
     base_stream: media.core.StreamInfo,
     spec: OutputStreamSpec,
@@ -2003,7 +2093,7 @@ priv fn tc_encode_video_frames(
     mut stats: TranscodeStats,
     mut total_bytes: u64,
     limits: media.core.Limits,
-) -> (media.core.StreamInfo, Vec<media.core.Packet>, media.core.Rational, i64) fails { media.core.Error } {
+) -> (media.core.StreamInfo, Vec<media.core.Packet>, media.core.Rational, i64) needs { media.hwaccel.Accelerator } fails { media.core.Error } {
     if !can_encode_video(dst_codec) {
         fail .Unsupported
     }
@@ -2018,7 +2108,8 @@ priv fn tc_encode_video_frames(
     } else {
         TC_DEFAULT_FPS
     }
-    let enc_opt: Option<AnyVideoEncoder> = .None
+    let enc_opt: Option<VideoEncoderSession> = .None
+    defer tc_close_encoder(mut enc_opt)
     let final_w = src_vp.width
     let final_h = src_vp.height
     let final_fmt = src_vp.format
@@ -2096,7 +2187,21 @@ priv fn tc_encode_video_frames(
                 stream_index: out_idx
                 annexb: out_fmt is .AnnexB | .MpegTs | .M2ts | .MpegPs
             }
-            enc_opt = .Some(AnyVideoEncoder.open(dst_codec, ecfg, vopts, limits)?)
+            let enc_backend = if !(spec.hw_encode_backend is .None) && rt.config.enabled {
+                spec.hw_encode_backend
+            } else { rt.config.encode_backend }
+            let enc = VideoEncoderSession.open(
+                mut rt, dst_codec, enc_backend, rt.config.device_selector,
+                ecfg, vopts, rt.config.allow_implicit_transfer, rt.config.fallback, limits,
+            )?
+            rt.report.encode = StageDecision {
+                requested: enc_backend
+                active: enc.backend()
+                is_hardware: enc.is_hardware()
+                device_name: enc.device_name()
+                fallback_reason: enc.fallback_reason()
+            }
+            enc_opt = .Some(move enc)
         }
         let enc_state = std.mem.replace(mut enc_opt, .None)
         let .Some(enc) = move enc_state else { fail .InvalidArgument }
@@ -2112,7 +2217,12 @@ priv fn tc_encode_video_frames(
 
     let (extradata, raw_codec_tag): (Vec<u8>, u32) = match move std.mem.replace(mut enc_opt, .None) {
         .Some(enc) => {
+            defer enc.close()
             let flushed = enc.flush_encoder()?
+            rt.report.uploads += enc.uploads
+            rt.report.downloads += enc.downloads
+            rt.report.maps += enc.maps
+            rt.report.zero_copy_frames += enc.zero_copy_frames
             for ep in move flushed { tc_push_raw_packet(mut raw_pkts, mut raw_bytes, move ep, limits)? }
             (enc.extradata() ?? [], enc.codec_tag())
         }

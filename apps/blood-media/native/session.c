@@ -1,4 +1,4 @@
-// Framework bindings for the opt-in macOS host. Only owned CoreMedia objects
+// Framework bindings for the standard macOS CLI. Only owned CoreMedia objects
 // survive a call. The synchronous interface has one outstanding sample per session.
 #include <VideoToolbox/VideoToolbox.h>
 #include <pthread.h>

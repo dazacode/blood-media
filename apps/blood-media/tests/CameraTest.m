@@ -94,6 +94,62 @@ static void testBoundedDetail(void) {
     }
 }
 
+// Include code values without an 8-bit representation and the very ends of
+// the full-range signal. Compare both components of every mirrored UV pair.
+static uint16_t pattern(BOOL ten, BOOL full, int p, int x, int y) {
+    int bottom = full ? 0 : (ten ? 64 : 16);
+    int top = full ? (ten ? 1023 : 255) : (ten ? 940 : 235);
+    int num = x + y * 34;
+    int value = p ? 91 + (num * 7) % 139 : num == 0 ? bottom : num == 1 ? top : bottom + num % (top - bottom + 1);
+    return ten ? (uint16_t)(value << 6) : (uint16_t)value;
+}
+
+static void testFormat(OSType format, BOOL ten, BOOL full) {
+    BMediaCameraOptions options = {.width=34, .height=18, .flip=YES, .pixelFormat=format};
+    BMediaCamera *stream = [[BMediaCamera alloc] initWithOptions:options];
+    assert(stream);
+    CVPixelBufferRef frame = NULL;
+    NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey:@{}, (id)kCVPixelBufferMetalCompatibilityKey:@YES};
+    assert(!CVPixelBufferCreate(NULL, 34, 18, format, (__bridge CFDictionaryRef)attrs, &frame));
+    assert(!CVPixelBufferLockBaseAddress(frame, 0));
+    for (int plane = 0; plane < 2; ++plane) {
+        uint8_t *ptr = CVPixelBufferGetBaseAddressOfPlane(frame, plane);
+        for (int y = 0; y < (plane ? 9 : 18); ++y) {
+            for (int x = 0; x < 34; ++x) {
+                uint16_t v = pattern(ten, full, plane, x, y);
+                if (ten) ((uint16_t *)ptr)[x] = v;
+                else ptr[x] = (uint8_t)v;
+            }
+            ptr += CVPixelBufferGetBytesPerRowOfPlane(frame, plane);
+        }
+    }
+    assert(!CVPixelBufferUnlockBaseAddress(frame, 0));
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    BOOL ok = [stream submit:frame time:CMTimeMake(0,60) cut:NO completion:^(CVPixelBufferRef out, CMTime time) {
+        assert(out && CVPixelBufferGetPixelFormatType(out) == format);
+        assert(!CVPixelBufferLockBaseAddress(out, kCVPixelBufferLock_ReadOnly));
+        for (int plane = 0; plane < 2; ++plane) {
+            const uint8_t *ptr = CVPixelBufferGetBaseAddressOfPlane(out, plane);
+            for (int y = 0; y < (plane ? 9 : 18); ++y) {
+                for (int x = 0; x < 34; ++x) {
+                    int ix = plane ? ((16 - x/2) * 2 + x % 2) : 33 - x;
+                    uint16_t v = ten ? ((const uint16_t *)ptr)[x] : ptr[x];
+                    if (v != pattern(ten, full, plane, ix, y))
+                        fprintf(stderr, "format=%x plane=%d (%d,%d) got %u, expected %u\n", format, plane, x, y,
+                                v, pattern(ten, full, plane, ix, y));
+                    assert(v == pattern(ten, full, plane, ix, y));
+                }
+                ptr += CVPixelBufferGetBytesPerRowOfPlane(out, plane);
+            }
+        }
+        assert(!CVPixelBufferUnlockBaseAddress(out, kCVPixelBufferLock_ReadOnly));
+        dispatch_semaphore_signal(done);
+    }];
+    assert(ok);
+    CVPixelBufferRelease(frame);
+    waitFor(done);
+}
+
 static void testTemporal(void) {
     BMediaCameraOptions cfg = {.width=1280, .height=720, .denoise=YES, .strength=75, .clarityQ10=192, .peak=15, .flip=YES};
     BMediaCamera *stream = [[BMediaCamera alloc] initWithOptions:cfg];
@@ -121,6 +177,11 @@ int main(void) {
     @autoreleasepool {
         testBoundedDetail();
         puts("PASS async NV12, ordered timestamps, flipped Y/UV, attachments, queue and pool limits");
+        testFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, NO, NO);
+        testFormat(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, NO, YES);
+        testFormat(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, YES, NO);
+        testFormat(kCVPixelFormatType_420YpCbCr10BiPlanarFullRange, YES, YES);
+        puts("PASS pixel-exact native video and full range Y + UV for NV12 and P010");
         testTemporal();
     }
     return 0;

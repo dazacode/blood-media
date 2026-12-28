@@ -1,4 +1,4 @@
-// Direct video-range Y and UV operations on IOSurface planes. The integer
+// Direct 8-bit NV12 and 10-bit P010 Y and UV operations on IOSurface planes. The integer
 // expressions match media.filter's scalar definitions, including edge clamp,
 // signed division, flip direction and Q4.12 rounding. No RGB intermediary.
 #import <Metal/Metal.h>
@@ -8,9 +8,9 @@
 static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
     using namespace metal;
 
-    int luma(texture2d<float, access::read> y, int2 p) {
+    int luma(texture2d<float, access::read> y, int2 p, float codes) {
         uint2 at = uint2(clamp(p, int2(0), int2(y.get_width()-1, y.get_height()-1)));
-        return int(round(y.read(at).r * 255.0f));
+        return int(round(y.read(at).r * codes));
     }
 
     // AV1 §7.18.3. The Blood host supplies the uncorrelated luma
@@ -53,7 +53,12 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
         uint width = y.get_width(), height = y.get_height();
         if (xy.x >= width || xy.y >= height) return;
         int2 p = int2(xy);
-        int v = luma(y, p);
+        // P010 stores each 10-bit code in the high bits of a word.
+        int unit = config[4] ? 4 : 1;
+        float codes = config[4] ? (65535.0f / 64) : 255.0f;
+        int lo = config[5] ? 0 : 16 * unit;
+        int hi = config[5] ? 256 * unit - 1 : 235 * unit;
+        int v = luma(y, p, codes);
         if (config[0] == 2) {
             int grain = film_luma(pattern, width, xy);
             int noise = (config[1] * grain + 128) >> 8;
@@ -63,18 +68,18 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
             for (int j = 0; j < 9; ++j) {
                 for (int i = 0; i < 15; ++i) {
                     int tap = taps[15 * j + i];
-                    if (tap) sum += tap * luma(y, p + int2(i-7, j-4));
+                    if (tap) sum += tap * luma(y, p + int2(i-7, j-4), codes);
                 }
             }
             v = clamp((sum + 2048) / 4096, 0, 255);
         } else {
-            int edge = 4*v - luma(y,p+int2(-1,0)) - luma(y,p+int2(1,0))
-                           - luma(y,p+int2(0,-1)) - luma(y,p+int2(0,1));
-            if (config[2] > 0 && abs(edge) >= config[2]) v = (v > 125) ? 16 : 235;
-            else v = clamp(v + (edge * config[1] + 2048) / 4096, 16, 235);
+            int edge = 4*v - luma(y,p+int2(-1,0),codes) - luma(y,p+int2(1,0),codes)
+                           - luma(y,p+int2(0,-1),codes) - luma(y,p+int2(0,1),codes);
+            if (config[2] > 0 && abs(edge) >= config[2] * unit) v = (v > (lo + hi) / 2) ? lo : hi;
+            else v = clamp(v + (edge * config[1] + 2048) / 4096, lo, hi);
         }
         uint2 d = config[3] ? uint2(width - 1 - xy.x, xy.y) : xy;
-        dstY.write(float4(float(v)/255.0f), d);
+        dstY.write(float4(float(v)/codes), d);
         if (xy.x < width / 2 && xy.y < height / 2) {
             uint2 dc = config[3] ? uint2(width / 2 - 1 - xy.x, xy.y) : xy;
             dstUV.write(uv.read(xy), dc);
@@ -96,9 +101,10 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
 @implementation BMLuma {
     id<MTLCommandQueue> _queue;
     id<MTLComputePipelineState> _pipeline;
-    int _config[4];
+    int _config[6];
     int16_t _taps[135];
     BOOL _ready;
+    BOOL _chromaGrid;
     id<MTLBuffer> _pattern;
 }
 - (instancetype)initWithSource:(NSString *)source kernel:(NSString *)entry {
@@ -121,6 +127,7 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
 - (instancetype)initHDR:(uint32_t)config {
     self = [self initWithSource:hdrSource kernel:@"live_hdr"];
     if (!self) return nil;
+    _chromaGrid = YES;
     _config[0] = config & 16383;
     _config[1] = (config >> 14) & 16383;
     _config[2] = (config >> 28) & 1;
@@ -171,7 +178,14 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
         CVPixelBufferRef pb = index < 2 ? src : dst;
         IOSurfaceRef surface = CVPixelBufferGetIOSurface(pb);
         NSUInteger p = index & 1;
-        BOOL ten = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+        OSType format = CVPixelBufferGetPixelFormatType(pb);
+        BOOL ten = format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                   format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+        if (!index && !_config[0]) {
+            _config[4] = ten;
+            _config[5] = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+                         format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+        }
         if (!surface || CVPixelBufferGetPlaneCount(pb) != 2) return NO;
         MTLTextureDescriptor *desc = [MTLTextureDescriptor
             texture2DDescriptorWithPixelFormat:ten ? (p ? MTLPixelFormatRG16Unorm : MTLPixelFormatR16Unorm)
@@ -190,7 +204,9 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
     [run setBytes:_taps length:sizeof _taps atIndex:1];
     if (_pattern) [run setBuffer:_pattern offset:0 atIndex:2];
     else [run setBytes:_taps length:sizeof _taps atIndex:2];
-    int plane = CVPixelBufferGetPixelFormatType(dst) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ? 3 : 2;
+    // The HDR kernel owns a 2×2 cell. Direct P010 detail writes one luma
+    // sample per invocation, even though both processors use 16-bit textures.
+    int plane = _chromaGrid ? 3 : 2;
     MTLSize groups = MTLSizeMake((textures[plane].width + 15) / 16, (textures[plane].height + 15) / 16, 1);
     [run dispatchThreadgroups:groups threadsPerThreadgroup:MTLSizeMake(16,16,1)];
     [run endEncoding];

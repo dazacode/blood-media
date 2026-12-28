@@ -29,9 +29,7 @@ test "studio front end rejects impossible options before opening processors" {
     let b = studio_nodes("visionstab=zoom=1.2,visionflow=strength=0.5", limits)?
     assert b[0].camera.is_some() && b[1].denoiser.is_some()
     assert (try studio_result_dimensions(a[1], studio_small_frame(), limits)).is_err()
-}
 
-test "studio RGB bridge checks primaries, transfer, matrix and range independently" {
     let sdr = media.core.ColorDescriptor.bt709()
     assert studio_color_matches(media.core.ColorDescriptor.unspecified(), sdr)
     assert studio_color_matches(sdr, sdr)

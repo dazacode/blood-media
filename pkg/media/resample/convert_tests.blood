@@ -304,3 +304,173 @@ test "fuzz convert_pcm never traps" (seed: u64, mut random: std.Tape) {
     }
     assert out_ch <= lim.max_channels.to_u64()
 }
+
+test "SIMD downmix and fused F32p conversion match scalar reference" {
+    let lim = media.core.Limits.default()
+    let inv_s2 = 0.70710678118654752440
+    let frames: u64 = 37 // non-multiple of 4 and 8 to exercise SIMD + scalar tail
+
+    let planar51: Vec<Vec<f64>> = []
+    for c in 0u64..6u64 {
+        let ch = Vec.with_capacity<f64>(frames)
+        for i in 0u64..frames {
+            let t = (i + 1).to_f64() * 0.23 + c.to_f64() * 0.7
+            ch.push(std.f64.sin(t) * 0.35 + std.f64.cos(t * 1.7) * 0.15)
+        }
+        planar51.push(move ch)
+    }
+
+    // Normalization must scale the complete sum in both vector blocks and the tail.
+    for mode in 0..2u64 {
+        let normalize = mode == 1
+        let norm = if normalize { 1.0 / (1.0 + inv_s2 + inv_s2) } else { 1.0 }
+        let ref51 = downmix_to_stereo_scalar(
+            planar51, 2, 3, 4, 5, -1, -1,
+            inv_s2, 0.0, inv_s2, 0.0, norm, false, frames,
+        )
+        let simd51 = remix_channels(planar51, .Surround51Side, .Stereo, RemixOptions { normalize: normalize }, lim)?
+        assert simd51.len() == 2 && simd51[0].len() == frames && simd51[1].len() == frames
+        for i in 0u64..frames {
+            assert simd51[0][i] == ref51[0][i]
+            assert simd51[1][i] == ref51[1][i]
+        }
+    }
+
+    // An FMA changes the last bit of the sum here, crossing an S16 rounding
+    // threshold. Repeat one four-lane block plus its scalar tail. Exercise
+    // the side and back speaker contributions independently in 7.1.
+    let front = Vec.filled<f64>(5, -0.2219760082296397)
+    let surround = Vec.filled<f64>(5, 0.5116084083144479)
+    let silence = Vec.filled<f64>(5, 0.0)
+    let expected = round_clamp_s16_bits(front[0] + inv_s2 * surround[0])
+    assert expected == 4_581
+    let mixes: Vec<Vec<Vec<f64>>> = [
+        [front.clone(), front.clone(), silence.clone(), surround.clone(), surround.clone()],
+        [front.clone(), front.clone(), silence.clone(), silence.clone(), surround.clone(), surround.clone()],
+        [front.clone(), front.clone(), silence.clone(), silence.clone(), surround.clone(), surround.clone(), silence.clone(), silence.clone()],
+        [front.clone(), front.clone(), silence.clone(), silence.clone(), silence.clone(), silence.clone(), surround.clone(), surround.clone()],
+    ]
+    let layouts: [media.core.ChannelLayout; 4] = [.Surround50, .Surround51Side, .Surround71, .Surround71Wide]
+    for idx in 0..4u64 {
+        let pcm = remix_channels(mixes[idx], layouts[idx], .Stereo, RemixOptions {}, lim)?
+        let bits = from_planar(pcm, .S16, .Little, lim)?
+        for j in 0..10u64 {
+            assert std.bytes.load_u16_le(bits[0], j * 2).to_u32() == expected
+        }
+        let norm = if idx < 2 { 1.0 / (1.0 + inv_s2 + inv_s2) } else { 1.0 / (1.0 + inv_s2 + inv_s2 + inv_s2) }
+        let normalized = remix_channels(mixes[idx], layouts[idx], .Stereo, RemixOptions { normalize: true }, lim)?
+        for ch in 0..2u64 {
+            for frame in 0..5u64 {
+                assert normalized[ch][frame] == pcm[ch][frame] * norm
+            }
+        }
+    }
+
+    // Fused F32p 5.1 -> F32 stereo and S16 stereo vs reference path (including NaN / clip edge cases).
+    planar51[0][3] = 1.5
+    planar51[1][3] = -1.5
+    planar51[0][11] = std.f64.NAN
+    let f32p_planes = from_planar(planar51, .F32p, .Little, lim)?
+    let f_in1 = media.core.AudioFrame {
+        sample_rate: 48_000
+        sample_count: frames.to_u32()
+        format: .F32p
+        layout: .Surround51Side
+        planes: f32p_planes.clone()
+        timing: media.core.Timestamp {}
+        side_data: []
+    }
+    let out_f32 = convert_frame(move f_in1, .F32, .Stereo, .Little, .Little, lim)?
+    let ref_planar = to_planar(f32p_planes, .F32p, 6, frames, .Little, lim)?
+    let ref_dm = remix_channels(ref_planar, .Surround51Side, .Stereo, RemixOptions {}, lim)?
+    let ref_f32 = from_planar(ref_dm, .F32, .Little, lim)?
+    assert out_f32.planes.len() == 1 && out_f32.planes[0].len() == ref_f32[0].len()
+    for i in 0u64..(frames * 2) {
+        let a = std.f32.from_bits(std.bytes.load_u32_le(out_f32.planes[0].view_of(), i * 4))
+        let b = std.f32.from_bits(std.bytes.load_u32_le(ref_f32[0].view_of(), i * 4))
+        if std.f32.is_nan(b) {
+            assert std.f32.is_nan(a)
+        } else {
+            assert a == b
+        }
+    }
+
+    let f_in2 = media.core.AudioFrame {
+        sample_rate: 48_000
+        sample_count: frames.to_u32()
+        format: .F32p
+        layout: .Surround51Side
+        planes: move f32p_planes
+        timing: media.core.Timestamp {}
+        side_data: []
+    }
+    let out_s16 = convert_frame(move f_in2, .S16, .Stereo, .Little, .Little, lim)?
+    let ref_s16 = from_planar(ref_dm, .S16, .Little, lim)?
+    assert out_s16.planes.len() == 1 && out_s16.planes[0].len() == ref_s16[0].len()
+    for i in 0u64..(frames * 2) {
+        let a = std.bytes.load_i16_le(out_s16.planes[0].view_of(), i * 2).to_i32()
+        let b = std.bytes.load_i16_le(ref_s16[0].view_of(), i * 2).to_i32()
+        assert a == b
+    }
+
+    // SIMD interleaved F32 stereo unpack matches scalar `read_pcm_sample` (including NaN and tail).
+    let f32_unpacked = to_planar(out_f32.planes, .F32, 2, frames, .Little, lim)?
+    assert f32_unpacked.len() == 2 && f32_unpacked[0].len() == frames && f32_unpacked[1].len() == frames
+    for i in 0u64..frames {
+        let want_l = std.f32.from_bits(std.bytes.load_u32_le(out_f32.planes[0].view_of(), i * 8)).to_f64()
+        let want_r = std.f32.from_bits(std.bytes.load_u32_le(out_f32.planes[0].view_of(), i * 8 + 4)).to_f64()
+        if std.f64.is_nan(want_l) {
+            assert std.f64.is_nan(f32_unpacked[0][i])
+        } else {
+            assert f32_unpacked[0][i] == want_l
+        }
+        if std.f64.is_nan(want_r) {
+            assert std.f64.is_nan(f32_unpacked[1][i])
+        } else {
+            assert f32_unpacked[1][i] == want_r
+        }
+    }
+}
+
+test "SIMD S16 quantization matches scalar rounding at negative half steps and tails" {
+    let cases: [f64; 16] = [
+        -0.5, 0.5, -1.5, 1.5, -32_767.5, 32_766.5, -32_768.0, 32_768.0,
+        -0.4999999701976776, 0.4999999701976776, -0.50001, 0.50001, -128.5, 128.5, -0.1, 0.1,
+    ]
+    let n = 33u64
+    let left = Vec.with_capacity<f64>(n)
+    let right = Vec.with_capacity<f64>(n)
+    let zero = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        left.push(cases[i % 16] / 32_768.0)
+        right.push(-cases[i % 16] / 32_768.0)
+        zero.push(0.0)
+    }
+    let planes = from_planar([left.clone(), right.clone(), move zero], .F32p, .Little, media.core.Limits.default())?
+    let stereo = Vec.with_capacity<u8>(n * 4)
+    let downmix = Vec.with_capacity<u8>(n * 4)
+    for i in 0..(n * 4) { stereo.push(0); downmix.push(0) }
+    fused_f32p_stereo_to_s16le_stereo_simd(planes[0], planes[1], mut stereo, n)
+    fused_f32p_51_to_s16le_stereo_simd(planes[0], planes[1], planes[2], planes[2], planes[2], mut downmix, n)
+    for i in 0..n {
+        let want = round_clamp_s16_bits(left[i]) | (round_clamp_s16_bits(right[i]) << 16)
+        assert std.bytes.load_u32_le(stereo, i * 4) == want
+        assert std.bytes.load_u32_le(downmix, i * 4) == want
+    }
+
+    // This cancellation rounds to 4739 if the mix is narrowed to F32 before
+    // the S16 quantizer. Repeat through multiple SIMD blocks and the tail.
+    let front = Vec.with_capacity<f64>(n)
+    let center = Vec.with_capacity<f64>(n)
+    let surround = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        front.push(0.6241489052772522)
+        center.push(-0.32055428624153137)
+        surround.push(-0.35761964321136475)
+    }
+    let src = from_planar([move front, move center, move surround], .F32p, .Little, media.core.Limits.default())?
+    fused_f32p_51_to_s16le_stereo_simd(src[0], src[0], src[1], src[2], src[2], mut downmix, n)
+    for i in 0..(n * 2) {
+        assert std.bytes.load_i16_le(downmix, i * 2) == 4_738
+    }
+}

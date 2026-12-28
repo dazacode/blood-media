@@ -1,6 +1,271 @@
 /// Comprehensive unit and integration tests for `codec_dispatch` and `transcode`.
 namespace media.pipeline
 
+test "transcode: cached planar video scale matches media.color.scale_frame and preserves side_data" {
+    let lim = media.core.Limits.default()
+    let y = Vec.filled<u8>(64 * 36, 128u8)
+    let u = Vec.filled<u8>(32 * 18, 96u8)
+    let v = Vec.filled<u8>(32 * 18, 160u8)
+    for row in 0u64..36 {
+        for col in 0u64..64 {
+            y[row * 64 + col] = ((col * 3 + row * 5) & 0xFF).to_u8()
+        }
+    }
+    let vf = media.core.VideoFrame {
+        width: 64, height: 36, format: .Yuv420p
+        planes: [move y, move u, move v], strides: [64, 32, 32]
+        timing: media.core.Timestamp { pts: .Some(10), dts: .Some(10), time_base: media.core.Rational { num: 1, den: 30 } }
+        side_data: [media.core.SideData { kind: .Opaque, tag: "keep", data: [1u8, 2, 3] }]
+    }
+    let want = media.color.scale_frame(vf.clone(), 32, 18, .Bilinear, lim)?
+    let plan: Option<media.color.ScalePlan> = .None
+    let got1 = tc_adapt_video_frame_cached(vf.clone(), .H264, 32, 18, .Unknown, mut plan, lim)?
+    assert plan.is_some()
+    let got2 = tc_adapt_video_frame_cached(vf, .H264, 32, 18, .Unknown, mut plan, lim)?
+    assert got1.width == 32 && got1.height == 18 && got1.format is .Yuv420p
+    assert got1.timing.pts == .Some(10) && got1.side_data.len() == 1 && got1.side_data[0].tag == "keep"
+    for p in 0u64..3 {
+        assert std.bytes.eq(got1.planes[p], want.planes[p])
+        assert std.bytes.eq(got2.planes[p], want.planes[p])
+    }
+}
+
+test "transcode: a still image starts at the keyframe and matches a full decode" {
+    let lim = media.core.Limits.default()
+    let (mp4, _) = transcode(TranscodeConfig {
+        inputs: [InputSpec { data: tct_make_y4m(16, 16, 9)? }]
+        output_format: .Mp4
+        output_streams: [OutputStreamSpec { codec: .Some(.H264), gop_size: .Some(4) }]
+        limits: lim.clone()
+    })?
+    // Reference: every frame decoded from the start.
+    let d = open_format_bytes_as(.Mp4, mp4, media.container.DemuxOptions { limits: lim.clone() })?
+    let st = d.info().streams[0].clone()
+    let pkts: Vec<media.core.Packet> = []
+    while d.read_packet()? is .Some(p) { pkts.push(move p) }
+    assert pkts.len() == 9 && pkts[4].keyframe && pkts[8].keyframe && !pkts[6].keyframe
+    let dec = AnyVideoDecoder.from_stream(st, media.video.DecodeConfig { limits: lim.clone() })?
+    let frames: Vec<media.core.VideoFrame> = []
+    for p in pkts { for f in move dec.decode_packet(p)? { frames.push(move f) } }
+    for f in move dec.flush()? { frames.push(move f) }
+    assert frames.len() == 9
+
+    for n in [0u64, 4, 7] {
+        let .Some(us) = tc_ts_us_opt(frames[n].timing.pts, frames[n].timing.time_base, st.time_base)? else { fail media.core.Error.NotFound }
+        let want = media.image.encode(tc_adapt_video_frame(frames[n].clone(), .Png, 0, 0, .Unknown, lim)?, .Png, media.image.EncodeOptions {})?
+        let want_px = media.image.png_decode(want, media.image.DecodeOptions { limits: lim.clone() })?
+        for on_input in [false, true] {
+            let (png, stats) = transcode(TranscodeConfig {
+                inputs: [InputSpec {
+                    data: mp4.clone()
+                    start_time_us: if on_input { .Some(us) } else { .None }
+                }]
+                output_format: .Png
+                start_time_us: if on_input { .None } else { .Some(us) }
+                limits: lim.clone()
+            })?
+            let got = media.image.png_decode(png, media.image.DecodeOptions { limits: lim.clone() })?
+            assert std.bytes.eq(got.planes[0], want_px.planes[0])
+            assert stats.frames_decoded == n % 4 + 1
+        }
+    }
+    // Past the last frame there is nothing to show.
+    assert (try transcode(TranscodeConfig {
+        inputs: [InputSpec { data: move mp4 }]
+        output_format: .Png
+        start_time_us: .Some(60_000_000)
+        limits: move lim
+    })) is .Err(.NotFound)
+}
+
+test "transcode: both still offsets are relative to a nonzero transport clock" {
+    let info = media.container.Info.new(.MpegTs, "mpegts", "video/mp2t")
+    info.start_time_us = .Some(1_480_000)
+    let src = InputSpec { data: [], duration_us: .Some(1_000_000) }
+    let output_seek = tc_still_scan(src, info, 0, .Some(400_000))?
+    assert output_seek.fast && output_seek.target_us == 1_880_000
+    assert output_seek.end_us == .Some(2_480_000)
+    src.start_time_us = .Some(250_000)
+    let combined = tc_still_scan(src, info, 0, .Some(150_000))?
+    assert combined.target_us == output_seek.target_us && combined.shift_us == 1_730_000
+    assert combined.end_us == .Some(2_730_000)
+    src.start_time_us = .Some(0)
+    let beginning = tc_still_scan(src, info, 0, .None)?
+    assert !beginning.fast && beginning.end_us == .Some(2_480_000)
+}
+
+priv fn tct_still_at(move data: Vec<u8>, at: i64) -> (Vec<u8>, TranscodeStats) fails { media.core.Error } {
+    transcode(TranscodeConfig {
+        inputs: [InputSpec { data: move data }]
+        output_format: .Png
+        start_time_us: .Some(at)
+        limits: media.core.Limits.default()
+    })?
+}
+
+test "transcode: a still image falls back to a full decode when its keyframe is not one" {
+    let lim = media.core.Limits.default()
+    // Nine identical frames, so the P-frames only copy their reference.
+    let y4m = tct_make_y4m(16, 16, 9)?
+    let size: u64 = 6 + 16 * 16 * 3 / 2
+    let base = y4m.len() - 9 * size
+    for f in 1u64..9 { for i in 0..size { y4m[base + f * size + i] = y4m[base + i] } }
+    let (mp4, _) = transcode(TranscodeConfig {
+        inputs: [InputSpec { data: move y4m }]
+        output_format: .Mp4
+        output_streams: [OutputStreamSpec { codec: .Some(.H264), gop_size: .Some(4) }]
+        limits: lim.clone()
+    })?
+    let d = open_format_bytes_as(.Mp4, mp4, media.container.DemuxOptions { limits: lim.clone() })?
+    let info = d.info().to_owned()
+    let mx = create_format_muxer(.Mp4, media.container.MuxOptions { limits: lim.clone() })?
+    mx.write_header(info)?
+    let target: i64 = 0
+    let n: u64 = 0
+    while d.read_packet()? is .Some(p) {
+        if n == 6 { p.keyframe = true }
+        if n == 7 { target = tc_ts_us_opt(p.timing.pts, p.timing.time_base, info.streams[0].time_base)? ?? 0 }
+        mx.write_packet(p)?
+        n += 1
+    }
+    mx.write_trailer()?
+    let (want, seeked) = tct_still_at(move mp4, target)?
+    let (got, full) = tct_still_at(mx.into_bytes(), target)?
+    assert seeked.frames_decoded == 4 && full.frames_decoded == 8
+    assert std.bytes.eq(got, want)
+}
+
+test "transcode: only complete non-reference H.264 access units are disposable" {
+    // Access unit delimiter, SEI, two non-reference slices.
+    let avcc = [0u8, 0, 0, 2, 0x09, 0xF0, 0, 0, 0, 2, 0x06, 0x80, 0, 0, 0, 3, 0x01, 0x9A, 0x80, 0, 0, 0, 2, 0x01, 0x40]
+    assert tc_h264_is_disposable(avcc, 4)
+    for i in 0..avcc.len() {
+        // Cutting right after the first slice leaves a complete unit.
+        assert tc_h264_is_disposable(avcc[0..i], 4) == (i == 19)
+    }
+    let annexb = [0u8, 0, 0, 1, 0x09, 0xF0, 0, 0, 1, 0x01, 0x9A, 0x80, 0, 0, 1, 0x01, 0x40]
+    assert tc_h264_is_disposable(annexb, 0)
+    // A reference slice, an IDR slice, a parameter set or a data partition anywhere keeps the packet.
+    for kind in [0x41u8, 0x21, 0x65, 0x67, 0x68, 0x02] {
+        let a = annexb
+        a[15] = kind
+        assert !tc_h264_is_disposable(a, 0)
+        let b = avcc
+        b[23] = kind
+        assert !tc_h264_is_disposable(b, 4)
+    }
+    assert !tc_h264_is_disposable([], 0) && !tc_h264_is_disposable([], 4) && !tc_h264_is_disposable([0u8, 0, 1], 0)
+    assert !tc_h264_is_disposable([0xFFu8, 0xFF, 0xFF, 0xFF, 0x01], 4) && !tc_h264_is_disposable([0u8, 0, 0, 0, 0x01], 4)
+}
+
+test "transcode: a large downscale samples the same pixels as a full conversion" {
+    let lim = media.core.Limits.default()
+    for (fmt, cw, ch) in [(media.core.PixelFormat.Yuv420p, 11u64, 9u64), (.Yuv422p, 11, 17), (.Yuv444p, 21, 17)] {
+        // 21x17 with padded rows and a different pattern per plane.
+        let planes: Vec<Vec<u8>> = []
+        for (i, w, h) in [(1u64, 21u64, 17u64), (2, cw, ch), (3, cw, ch)] {
+            let p: Vec<u8> = []
+            for y in 0..h { for x in 0..w + 3 { p.push(((x * 31 * i + y * 57 + i * 40) & 0xFF).to_u8()) } }
+            planes.push(move p)
+        }
+        let f = media.core.VideoFrame { width: 21, height: 17, format: fmt, planes: move planes, strides: [24, cw + 3, cw + 3], timing: media.core.Timestamp {}, side_data: [] }
+        // An RGBA source always takes the full conversion.
+        let rgba = f.clone()
+        rgba.format = .Rgba
+        rgba.planes = [tc_frame_to_rgba(f, lim)?]
+        rgba.strides = [84]
+        for (dw, dh) in [(5u32, 4u32), (10, 8), (1, 1), (7, 8)] {
+            let want = tc_resize_video_frame(rgba.clone(), dw, dh, lim)?
+            let same = tc_rgba_to_frame(want.planes[0], f.clone(), dw, dh, fmt, lim)?
+            let got = tc_resize_video_frame(f.clone(), dw, dh, lim)?
+            assert got.width == dw && got.height == dh && got.format == fmt
+            for i in 0u64..3 { assert std.bytes.eq(got.planes[i], same.planes[i]) }
+        }
+        for i in 0u64..3 {
+            let short = f.clone()
+            let _ = short.planes[i].pop()?
+            assert (try tc_resize_video_frame(move short, 5, 4, lim)) is .Err(.Truncated)
+        }
+    }
+}
+
+/// Decodes `ogg` to WAV through the buffered, streaming, and threaded paths, checks that they agree, and returns the WAV.
+priv fn pt_ogg_paths_agree(
+    ogg: [u8],
+    start: Option<i64>,
+    lim: media.core.Limits,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { media.core.Error } {
+    let spec = OutputStreamSpec { codec: .Some(.PcmS16Le) }
+    let (mem_wav, mem_st) = transcode(TranscodeConfig {
+        inputs: [InputSpec { data: ogg.to_vec(), format: .Ogg }]
+        output_format: .Wav
+        output_streams: [spec.clone()]
+        start_time_us: start
+        limits: lim.clone()
+    })?
+    let scfg = StreamTranscodeConfig { input_format: .Ogg, output_format: .Wav, spec: move spec, start_time_us: start, limits: lim.clone() }
+    let stm_wav = provide { media.io.Source.Memory(ogg.to_vec()), media.io.Sink.Memory(.None) } {
+        let _ = transcode_stream(scfg.clone())?
+        media.io.Sink.Memory.take_bytes()
+    }
+    let (par_wav, par_st) = provide { media.io.Source.Memory(ogg.to_vec()), media.io.Sink.Memory(.None) } {
+        let st = transcode_stream_par(scfg)?
+        (media.io.Sink.Memory.take_bytes(), st)
+    }
+    assert stm_wav == mem_wav
+    assert par_wav == mem_wav
+    assert par_st.frames_decoded == mem_st.frames_decoded
+    mem_wav
+}
+
+test "Ogg Opus decodes the same buffered, streamed, and threaded, with the end-of-stream trim" {
+    let lim = media.core.Limits.default()
+    let wav = w4w_make_wav(w4w_make_sine_s16(48_000u32, 2u32, 43_200u32), lim.clone())?
+    let (full, _) = transcode(TranscodeConfig {
+        inputs: [InputSpec { data: wav, format: .Wav }]
+        output_format: .Ogg
+        output_streams: [OutputStreamSpec { codec: .Some(.Opus) }]
+        limits: lim.clone()
+    })?
+    // Remux with an end-of-stream granule that cuts one and a half packets, so the last packet yields nothing.
+    let src = open_format_bytes_as(.Ogg, full, media.container.DemuxOptions { limits: lim.clone() })?
+    let packets: Vec<media.core.Packet> = []
+    while src.read_packet()? is .Some(p) { packets.push(move p) }
+    let last = packets.len() - 1
+    let cut_pts = (packets[last].timing.pts ?? 0) - 1_440
+    packets[last].timing.pts = .Some(cut_pts)
+    packets[last].timing.dts = .Some(cut_pts)
+    let mux = create_format_muxer(.Ogg, media.container.MuxOptions { limits: lim.clone() })?
+    mux.write_header(src.info())?
+    for p in packets { mux.write_packet(p)? }
+    mux.write_trailer()?
+    let ogg = FormatMuxer.into_bytes(move mux)
+    let whole = provide { std.tasks.PoolTasks } { pt_ogg_paths_agree(ogg, .None, lim)? }
+    let decoded = open_format_bytes_as(.Wav, whole, media.container.DemuxOptions { limits: lim.clone() })?
+    let bytes: u64 = 0
+    while decoded.read_packet()? is .Some(p) { bytes += p.data.len() }
+    let pre_skip = std.bytes.load_u16_le(src.info().streams[0].extradata, 10).to_u64()
+    assert bytes == (last * 960 - 480 - pre_skip) * 4
+    // RMS must consume the same presented samples, including a partial
+    // penultimate packet and a completely discarded last packet.
+    let opts = RmsLoudnessOptions { window_ms: 20, limits: lim.clone() }
+    let buffered = open_format_bytes_as(.Ogg, ogg, media.container.DemuxOptions { limits: lim.clone() })?
+    let levels = extract_rms_loudness_demuxer(mut buffered, opts.clone())?
+    let streamed = provide { media.io.Source.Memory(ogg.clone()) } {
+        stream_extract_rms_loudness(.Some(.Ogg), opts)?
+    }
+    assert levels.windows.len() == streamed.windows.len()
+    let measured: u64 = 0
+    for i in 0..levels.windows.len() {
+        assert levels.windows[i].sample_count == streamed.windows[i].sample_count
+        assert levels.windows[i].rms_db == streamed.windows[i].rms_db
+        measured += levels.windows[i].sample_count.to_u64()
+    }
+    assert measured == bytes / 4
+    let seeked = provide { std.tasks.PoolTasks } { pt_ogg_paths_agree(ogg, .Some(333_000), lim)? }
+    assert seeked.len() + 15_984 * 4 == whole.len()
+}
+
 priv fn tct_make_pcm_bytes(samples: u64, channels: u64) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(samples * channels * 2)
     for i in 0..samples {
@@ -245,7 +510,7 @@ test "codec_dispatch: capability queries and name parsers cover Wave 2 and stay 
     assert can_encode(.Opus) && can_encode(.Mp3) && can_encode(.Vorbis) && can_encode(.MonkeyAudio) && can_encode(.Tta)
     assert can_encode(.G722) && can_encode(.Sbc) && can_encode(.Lc3) && can_encode(.Aptx)
     assert can_encode(.AdpcmIma) && can_encode(.AdpcmMs) && can_encode(.PcmS24Le)
-    assert !can_encode(.Ac3) && !can_encode(.Dts) && !can_encode(.WmaV1) && !can_encode(.Ldac)
+    assert can_encode(.Ac3) && !can_encode(.Eac3) && !can_encode(.Dts) && !can_encode(.WmaV1) && !can_encode(.Ldac)
     assert !can_decode(.Tak) && !can_decode(.DtsX)
     // Subtitles
     assert can_decode(.Srt) && can_encode(.WebVtt) && can_decode(.Ass) && can_encode(.Tx3g)
@@ -1135,4 +1400,126 @@ test "codec_dispatch: only packets marked corrupt may fail to decode" {
     let ad = AnyAudioDecoder.open_with_mode(.Mp3, media.core.AudioParams { sample_rate: 48_000, layout: .Stereo }, [], media.audio.DecodeConfig { limits: move lim }, .Auto)?
     assert (try ad.decode_packet(bad)) is .Err(_)
     assert ad.decode_packet(marked)?.is_empty()
+}
+
+priv fn tct_aac_packets(count: u64) -> (media.container.Info, Vec<media.core.Packet>) {
+    let tb = media.core.Rational { num: 1, den: 48_000 }
+    let info = media.container.Info.new(.M4a, "m4a", "audio/mp4")
+    info.streams.push(media.container.StreamBuilder.new(0, .Audio, .Aac)
+        .with_time_base(tb)
+        .with_extradata([0x11u8, 0x90])
+        .with_audio(media.core.AudioParams { sample_rate: 48_000, layout: .Stereo, frame_size: 1_024 })
+        .finish())
+    let packets: Vec<media.core.Packet> = []
+    for i in 0..count {
+        let ts: Option<i64> = .Some(i.to_i64() * 1_024)
+        packets.push(media.core.Packet {
+            stream_index: 0
+            timing: media.core.Timestamp { pts: ts, dts: ts, duration: .Some(1_024), time_base: tb }
+            keyframe: true
+            data: [0x21u8, 0x10, i.to_u8()]
+            side_data: []
+        })
+    }
+    (move info, move packets)
+}
+
+test "AAC MP4 copy keeps decoder preroll and the packet spanning either seek" {
+    let (info, packets) = tct_aac_packets(12)
+    let src = e2e_mux_bytes(.M4a, info, packets, media.container.MuxOptions.default())?
+    for input_seek in [true, false] {
+        let (out, _) = transcode(TranscodeConfig {
+            inputs: [InputSpec { data: src.clone(), start_time_us: if input_seek { .Some(120_000) } else { .None } }]
+            output_format: .Mp4
+            output_streams: [OutputStreamSpec {}]
+            start_time_us: if input_seek { .None } else { .Some(120_000) }
+            duration_us: .Some(50_000)
+        })?
+        // Cut at sample 5760. Packet 5 starts 640 samples before the cut.
+        // Keep packet 7 through sample 8192, including its last 32 samples.
+        let demux = open_format_bytes_as(.Mp4, out, media.container.DemuxOptions.default())?
+        assert demux.info().duration_us == .Some(50_667)
+        let count = 0u64
+        while demux.read_packet()? is .Some(pkt) {
+            let i = count + 1
+            assert std.bytes.eq(pkt.data, packets[i].data)
+            assert pkt.timing.pts == .Some(i.to_i64() * 1_024 - 5_760)
+            assert pkt.timing.dts == pkt.timing.pts
+            assert pkt.discard == (i < 5)
+            count += 1
+        }
+        assert count == 7
+    }
+}
+
+test "AAC MP4 edits trim priming and the final short block in both muxers" {
+    let (info, packets) = tct_aac_packets(5)
+    let .Audio(ap) = info.streams[0].params else { fail media.core.Error.InvalidArgument }
+    ap.initial_padding = 2_048
+    info.streams[0].params = .Audio(ap)
+    let tail = tc_aac_trailing_padding(2_432, 0, .None, 1_024)
+    assert tail == 640
+    assert tc_aac_trailing_padding(4_096, 1_024, .Some(3_456), 1_024) == tail
+    assert tc_aac_trailing_padding(4_096, 0, .None, 1_024) == 0
+    let streamed = provide { media.io.Sink.Memory(.None) } {
+        let m = media.container.AnyStreamMuxer.from_format(.M4a, media.container.MuxOptions.default())?
+        m.write_header(info)?
+        for pkt in packets { m.write_packet(pkt)? }
+        m.set_audio_trailing_padding(0, tail)
+        m.write_trailer()?
+        media.io.Sink.Memory.take_bytes()
+    }
+    ap.trailing_padding = tail
+    info.streams[0].params = .Audio(ap)
+    let buffered = e2e_mux_bytes(.M4a, info, packets, media.container.MuxOptions { fast_start: true })?
+    for bytes in [move buffered, move streamed] {
+        // 5120 coded samples minus 2048 priming and 640 trailing.
+        let d = media.container.Mp4Demuxer.from_bytes(bytes, media.container.DemuxOptions.default())?
+        assert d.info().duration_us == .Some(50_667)
+        assert d.info().streams[0].params is .Audio(ap) && ap.initial_padding == 2_048 && ap.trailing_padding == 640
+        assert d.roll_distance(0, 0) == -1 && d.roll_distance(0, 4) == -1
+        assert d.read_packet()? is .Some(p) && p.timing.pts == .Some(-2_048) && p.discard
+        let _ = d.read_packet()?
+        assert d.read_packet()? is .Some(p) && p.timing.pts == .Some(0) && !p.discard
+    }
+}
+
+test "transcode: WAV to raw AC-3 mux and demux round-trip" {
+    let lim = media.core.Limits.default()
+    let wav = tct_make_wav(48_000u32, 2u32, tct_make_pcm_bytes(4_608, 2))?
+    assert can_mux(.Ac3) && can_mux(.Eac3)
+    let cfg = TranscodeConfig {
+        inputs: [InputSpec { data: move wav }]
+        output_format: .Ac3
+        output_streams: [OutputStreamSpec {
+            input_index: 0
+            stream_index: 0
+            codec: .Some(.Ac3)
+            bitrate: .Some(192_000)
+        }]
+        limits: lim.clone()
+    }
+    let (ac3_bytes, stats) = transcode(cfg)?
+    assert stats.streams_out == 1 && stats.packets_written >= 3
+    assert ac3_bytes.len() >= 21 && std.bytes.load_u16_be(ac3_bytes, 0) == 0x0B77
+    assert probe_bytes(ac3_bytes).container == .Ac3
+    let dem = open_format_bytes(ac3_bytes, media.container.DemuxOptions { limits: lim.clone() })?
+    assert dem.info().streams.len() == 1 && dem.info().streams[0].codec == .Ac3
+    let count: u64 = 0
+    while dem.read_packet()? is .Some(p) {
+        assert p.data.len() == 768
+        count += 1
+    }
+    assert count == stats.packets_written
+
+    // Strict side data & malformed non-sync packets are rejected.
+    let bad_mux = create_format_muxer(.Ac3, media.container.MuxOptions { limits: lim.clone() })?
+    let info = media.container.Info.new(.Ac3, "ac3", "audio/ac3")
+    info.streams.push(media.container.StreamBuilder.new(0, .Audio, .Ac3)
+        .with_time_base(media.core.Rational { num: 1, den: 48_000 })
+        .with_audio(media.core.AudioParams { sample_rate: 48_000, layout: .Stereo })
+        .finish())
+    bad_mux.write_header(info)?
+    let bad_pkt = media.core.Packet { stream_index: 0, timing: media.core.Timestamp {}, data: [0u8, 1, 2, 3, 4, 5, 6, 7], side_data: [] }
+    assert (try bad_mux.write_packet(bad_pkt)) is .Err(.Malformed)
 }

@@ -831,24 +831,28 @@ priv fn conv_capture(
         }
         if maps_ok {
             let ia0 = ca.inputs[0]
-            let in_fmt = if !ia0.format.is_empty() {
-                media.pipeline.parse_container_id(ia0.format)
-            } else {
-                let head = media.io.fs.read_head(ia0.path, media.container.RECOMMENDED_PROBE_BYTES)?
-                media.probe_bytes(head.bytes).container
-            }
-            if media.container.can_stream_demux(in_fmt) {
-                let s_limits = cli_limits_for_container(in_fmt)
-                let rep = run_stream_remux_files(
-                    ia0.path, ca.output_path, in_fmt, out_fmt,
-                    s_maps, ca.bsf_bindings, ca.side_data, ca.fragmented, true, s_limits,
-                )?
-                summary.streams = rep.streams_mapped.to_u64()
-                summary.packets = rep.packets_written
-                if ca.log_level >= .Info {
-                    write_stdout("converted ${rep.streams_mapped} stream(s), 0 decoded, 0 encoded, ${rep.packets_written} packet(s), ${rep.bytes_written} bytes -> ${ca.output_path}\n")?
+            let is_stdin = cli_is_stdin_path(ia0.path)
+            let can_use_stream = !is_stdin || (ca.bsf_bindings.is_empty() && !ia0.format.is_empty())
+            if can_use_stream {
+                let in_fmt = if !ia0.format.is_empty() {
+                    media.pipeline.parse_container_id(ia0.format)
+                } else {
+                    let head = media.io.fs.read_head(ia0.path, media.container.RECOMMENDED_PROBE_BYTES)?
+                    media.probe_bytes(head.bytes).container
                 }
-                return 0
+                if media.container.can_stream_demux(in_fmt) {
+                    let s_limits = cli_limits_for_container(in_fmt)
+                    let rep = run_stream_remux_files(
+                        ia0.path, ca.output_path, in_fmt, out_fmt,
+                        s_maps, ca.bsf_bindings, ca.side_data, ca.fragmented, true, s_limits,
+                    )?
+                    summary.streams = rep.streams_mapped.to_u64()
+                    summary.packets = rep.packets_written
+                    if ca.log_level >= .Info {
+                        write_stdout("converted ${rep.streams_mapped} stream(s), 0 decoded, 0 encoded, ${rep.packets_written} packet(s), ${rep.bytes_written} bytes -> ${ca.output_path}\n")?
+                    }
+                    return 0
+                }
             }
         }
     }
@@ -857,12 +861,13 @@ priv fn conv_capture(
     if !is_all_copy
         && ca.inputs.len() == 1
         && !media.pipeline.is_image_container(out_fmt)
-        && media.container.can_stream_mux(out_fmt)
+        && (media.container.can_stream_mux(out_fmt) || (out_fmt is .Avi && !ca.video_filter.is_empty()))
         && !ca.fast_start
         && ca.filter_complex.is_empty()
         && ca.inputs[0].start_time_us.is_none() && ca.inputs[0].duration_us.is_none()
         && ca.bsf_bindings.is_empty()
         && ca.inputs[0].path != ca.output_path
+        && !cli_is_stdin_path(ca.inputs[0].path)
     {
         let maps_ok = true
         let s_maps: Vec<media.pipeline.StreamMap> = []
@@ -914,9 +919,8 @@ priv fn conv_capture(
                         let sel = conv_select_codec_value(ca.codecs, 0, st.kind, 0)
                         let (codec, hw_enc_b) = conv_resolve_stream_codec_hw(sel, st.kind, out_fmt, ca.output_format, ca.output_path, fspec.is_some() || has_tx)?
                         let eff_codec = codec ?? media.core.CodecId.Unknown
-                        let is_ogg_trim = (in_fmt is .Ogg) && (st.codec is .Opus | .Vorbis)
+                        let is_ogg_trim = (in_fmt is .Ogg) && (st.codec is .Vorbis)
                         if (codec.is_some() || fspec.is_some()) && !(eff_codec is .Flac) && !is_ogg_trim {
-                            let (hw_cfg, hw_req, primary_b) = conv_build_hw_config(ca, if is_v { hw_enc_b } else { .None }, allow_emulated, is_v)
                             let spec = media.pipeline.OutputStreamSpec {
                                 input_index: 0u32
                                 stream_index: pairs[0].1
@@ -939,6 +943,12 @@ priv fn conv_capture(
                                 gop_size: if is_v { ca.gop_size } else { .None }
                                 hw_encode_backend: if is_v { hw_enc_b } else { .None }
                             }
+                            // Raw Y4M -> BWDIF -> AVI needs no hardware codec. Implicit
+                            // macOS probing would skip the bounded writer and buffer the clip.
+                            let raw_avi = out_fmt is .Avi && media.pipeline.can_stream_raw_avi(in_fmt, spec, s_limits)?
+                            let (hw_cfg, hw_req, primary_b) = conv_build_hw_config(
+                                ca, if is_v { hw_enc_b } else { .None }, allow_emulated, is_v && !raw_avi,
+                            )
                             let scfg = media.pipeline.StreamTranscodeConfig {
                                 input_format: in_fmt
                                 output_format: out_fmt
@@ -951,44 +961,59 @@ priv fn conv_capture(
                                 hw: move hw_cfg
                                 limits: s_limits.clone()
                             }
-                            let stats_r: Result<media.pipeline.TranscodeStats, media.core.Error> = try {
-                                provide { media.io.fs.Source.File(ia0.path) } {
-                                    provide { media.io.fs.Sink.File(ca.output_path, .None) } {
-                                        if hw_req {
-                                            let (st_out, report) = if ca.threads == 1 {
-                                                media.pipeline.transcode_stream_with_hw(scfg)?
-                                            } else {
-                                                media.pipeline.transcode_stream_par_with_hw(scfg)?
-                                            }
-                                            if ca.log_level >= .Info { conv_report_hw(report) }
-                                            summary.hardware = .Some(report.clone())
-                                            st_out
-                                        } else if ca.threads == 1 {
-                                            media.pipeline.transcode_stream(scfg)?
+                            if !(out_fmt is .Avi) || (raw_avi && !hw_req) {
+                                let stats_r: Result<media.pipeline.TranscodeStats, media.core.Error> = try {
+                                    provide { media.io.fs.Source.File(ia0.path) } {
+                                        if out_fmt is .Avi {
+                                            conv_raw_avi(scfg, ca.output_path, ca.threads)?
                                         } else {
-                                            media.pipeline.transcode_stream_par(scfg)?
+                                            provide { media.io.fs.Sink.File(ca.output_path, .None) } {
+                                                if hw_req {
+                                                    let (st_out, report) = if ca.threads == 1 {
+                                                        media.pipeline.transcode_stream_with_hw(scfg)?
+                                                    } else {
+                                                        media.pipeline.transcode_stream_par_with_hw(scfg)?
+                                                    }
+                                                    if ca.log_level >= .Info { conv_report_hw(report) }
+                                                    summary.hardware = .Some(report.clone())
+                                                    st_out
+                                                } else if ca.threads == 1 {
+                                                    media.pipeline.transcode_stream(scfg)?
+                                                } else {
+                                                    media.pipeline.transcode_stream_par(scfg)?
+                                                }
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            let stats = match move stats_r {
-                                .Ok(s) => s
-                                .Err(e) => {
-                                    if hw_req && (e is .Unsupported) {
-                                        return conv_report_hw_unsupported(ca, primary_b)
+                                let stats = match move stats_r {
+                                    .Ok(s) => s
+                                    .Err(e) => {
+                                        if hw_req && (e is .Unsupported) {
+                                            return conv_report_hw_unsupported(ca, primary_b)
+                                        }
+                                        fail e
                                     }
-                                    fail e
                                 }
+                                conv_capture_stats(mut summary, stats)
+                                if ca.log_level >= .Info {
+                                    write_stdout("converted ${stats.streams_out} stream(s), ${stats.frames_decoded} decoded, ${stats.frames_encoded} encoded, ${stats.packets_written} packet(s), ${stats.bytes_written} bytes -> ${ca.output_path}\n")?
+                                }
+                                return 0
                             }
-                            conv_capture_stats(mut summary, stats)
-                            if ca.log_level >= .Info {
-                                write_stdout("converted ${stats.streams_out} stream(s), ${stats.frames_decoded} decoded, ${stats.frames_encoded} encoded, ${stats.packets_written} packet(s), ${stats.bytes_written} bytes -> ${ca.output_path}\n")?
-                            }
-                            return 0
                         }
                     }
                 }
             }
+        }
+    }
+
+    if out_fmt is .Y4m && !has_vid_tx_pre && !has_aud_tx_pre {
+        if try_stream_overlay(ca, mut summary)? is .Some(bytes) {
+            if ca.log_level >= .Info {
+                write_stdout("converted ${summary.streams} stream(s), ${summary.decoded} decoded, ${summary.encoded} encoded, ${summary.packets} packet(s), ${bytes} bytes -> ${ca.output_path}\n")?
+            }
+            return 0
         }
     }
 
@@ -1013,7 +1038,11 @@ priv fn conv_capture(
             fail .LimitExceeded
         }
         let rem_budget = MAX_CLI_FILE_BYTES - total_read
-        let data = media.io.fs.read_file_bounded(ia.path, rem_budget)?
+        let data = if cli_is_stdin_path(ia.path) {
+            cli_read_stdin_bounded(rem_budget)?
+        } else {
+            media.io.fs.read_file_bounded(ia.path, rem_budget)?
+        }
         total_read += data.len()
         if (in_fmt is .Dsf | .Dff) || (media.probe_bytes(data).container is .Dsf | .Dff) {
             needs_dsd_limits = true
@@ -1377,4 +1406,18 @@ priv fn conv_resolve_threads(cli_threads: u32, env_threads: Option<str>) -> u32 
     } else {
         parsed.to_u32()
     }
+}
+
+/// Keep the buffered CLI's atomic replacement semantics while streaming AVI.
+priv fn conv_raw_avi(
+    cfg: media.pipeline.StreamTranscodeConfig, path: str, threads: u32,
+) -> media.pipeline.TranscodeStats needs { std.sys.Fs, media.io.Source, std.tasks.Tasks } fails { media.core.Error } {
+    let file = std.sys.AtomicFile.create(path, 0o644) catch { e => fail media.io.fs.map_io_error(e) }
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move file)
+    errdefer { let _ = try std.sys.Fs.remove_os(tmp) }
+    let stats = provide { media.io.fs.Sink.Staged(move fd) } {
+        if threads == 1 { media.pipeline.transcode_stream(cfg)? } else { media.pipeline.transcode_stream_par(cfg)? }
+    }
+    std.sys.Fs.rename_os(tmp, std.path.OsPath.from_str(path)) catch { e => fail media.io.fs.map_io_error(e) }
+    stats
 }

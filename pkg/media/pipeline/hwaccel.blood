@@ -1840,6 +1840,7 @@ priv fn hw_stream_video(
     let chain_opt: Option<BsfChain> = .None
     let header_written = false
     let dst_tb = frame_tb
+    let scale_plan: Option<media.color.ScalePlan> = .None
     let stats = TranscodeStats { streams_out: 1 }
     let handler = media.filter.StandardHandler.new()
 
@@ -1867,10 +1868,13 @@ priv fn hw_stream_video(
             for i in 0..filtered.len() {
                 if spec.max_frames is .Some(mf) && stats.frames_encoded >= mf { eof = true; break }
                 let item: media.hwaccel.VideoFrameData = if filtered[i] is .Cpu(vf) {
-                    let .Some(adapted) = tcs_prepare_video_frame(
-                        vf.clone(), src_stream, spec, dst_codec, frame_tb, ss_val, end_us,
-                        stats.frames_encoded.to_i64(), mut eof, limits,
-                    )? else {
+                    let prepared = provide { std.tasks.Tasks.Deterministic } {
+                        tcs_prepare_video_frame(
+                            vf.clone(), src_stream, spec, dst_codec, frame_tb, ss_val, end_us,
+                            stats.frames_encoded.to_i64(), mut eof, mut scale_plan, false, limits,
+                        )?
+                    }
+                    let .Some(adapted) = move prepared else {
                         if eof { break }
                         continue
                     }

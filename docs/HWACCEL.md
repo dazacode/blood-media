@@ -30,6 +30,8 @@ The CLI tries hardware decode and encode independently for normal video conversi
 
 Use `-hwaccel none` before `-i` to disable automatic acceleration. Use `-hwaccel videotoolbox` for explicit decoding or the `_videotoolbox` suffix for explicit encoding. Explicit requests are strict by default. Pass `--hwaccel-fallback cpu` to allow software when the requested session cannot open. At the default log level the CLI reports the active backend per video stage. The agent CLI reports `video_decode` and `video_encode` in JSON. Run `blood-media docs hardware` for examples.
 
+The [studio command](LIVE_STUDIO.md) also hosts macOS video and audio effects. Its processor checks run for the requested effect, size and input format. Codec enumeration alone cannot establish these capabilities. The host contains the Apple service calls and the portable graph remains in `media.filter`.
+
 ### Check the current Mac
 
 `hwaccels --codecs` prints one row per native FourCC. `hwaccels --codec NAME` accepts a codec family, a listed name or a FourCC. Add `--json` for a JSON array with `codec`, `fourcc`, and independent `hardware` and `adapter` decode/encode booleans. A known codec with no hardware support returns false values and exit status 0. Unknown names exit with status 2.

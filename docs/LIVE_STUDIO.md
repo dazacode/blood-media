@@ -1,0 +1,262 @@
+# Live studio
+
+Use `studio -live` to run a portable Blood video graph on a clock. On a Mac,
+`studio -vf` runs a linear video chain and `studio -af` processes speech.
+Everything in `pkg/media/filter/` is available without device access. The
+optional [OBS output](../apps/blood-media/obs/README.md) runs inside OBS.
+
+## Start with a camera feed
+
+Build the CLI from the workspace root. The examples use POSIX shell quoting.
+They expect YUV4MPEG2 (Y4M) video or signed 16-bit PCM WAV audio. Decode
+compressed sources first. Supply a new path for every recording.
+
+```sh
+mkdir -p build
+blood build blood_media.main -o build/blood-media
+B=./build/blood-media
+"$B" studio --help
+"$B" studio -i camera.y4m -live '[in]temporaldenoise,clarity[out]' clean.y4m
+"$B" studio -i - -live '[in]colorscope=x=4:y=6:w=16:h=10[out]' - < camera.y4m > pass.y4m
+"$B" studio -i camera.y4m -i backup.y4m \
+  -live '[cam][aux]autoswitch=on=dark:hold=2[out]' -delay 2 program.y4m
+```
+
+Use `-` or `pipe:0` for the first input and `-` or `pipe:1` for video output.
+The CLI writes each ready frame immediately. Drain stderr separately for
+scope JSON and diagnostics. A shell redirection opens its destination
+before the CLI runs. Pass a destination path directly for exclusive creation
+and automatic cleanup after an error. WAV output must be seekable.
+
+External graph labels follow the resolved input order. Match rates and
+provide exactly one frame per source on each tick. The CLI supports one
+program output with stable dimensions, pixel format and color description.
+`-delay N` queues N output frames then releases one per tick. The default
+is zero and EOF releases the rest in order. Byte and queue limits still apply.
+A delay changes delivery, preserving the original media clock.
+
+## Effect guide
+
+Use portable names with `-live` or `media.filter`. The last column lists
+explicit macOS effects for `-vf`. Only single-frame portable operations can
+also appear in a `-vf` chain. Processor choices vary with the OS, SDK, device,
+pixel format and dimensions. A native request can return `Unsupported`.
+
+| Operation | Portable graph or embedding | macOS host |
+|---|---|---|
+| Temporal denoise | `temporaldenoise=strength=0.65:threshold=24:search=4` | `vtdenoise=strength=75` or `visionflow=strength=0.75:threshold=32` |
+| Detail and peaking | `clarity=amount=1.125:peak=22:flip=true` | `mtlclarity` with the same arguments |
+| Convolution and texture | `fir15x9`, `filmgrain` | `mtlfir15x9`, `mtlfilmgrain=strength=43:seed=59` |
+| Expand and compress dynamic range | `autohdr`, `tonemap` | `mtlautohdr=transfer=hlg:peak=1000:white=203`, `citonemap=transfer=pq:peak=1000` |
+| Live RGB curves | `lut1d` with between-tick edits | `cigrade=file=look.cube:reload=true` |
+| Portrait blur, key and heatmap | `portrait=source=green:mode=blur:radius=12` or `source=alpha` | `person=mode=cutout` or `depth=mode=heatmap` |
+| Track and reframe | `autoframe=size=90x160` | `saliency=size=90x160` |
+| Enlarge and reorient | `edgescale=1280:720`, `orient=transpose` | `mtledgescale=percent=200`, `vtupscale=percent=150`, `vtrotate=90` |
+| Scopes and program routing | `colorscope`, `autoswitch` | `cihistogram`. Pipe into `-live` for switching |
+| Camera buffers | `TemporalState`, `apply_clarity`, `run_capture` | `BMediaCamera` for direct bi-planar capture |
+| Shake correction | `stabilize=zoom=1.25:smoothing=0.92:search=12` | `visionstab` with the same parameters |
+| Speech isolation | `voiceisolation` spectral suppression | `-af voiceisolation=mix=100:hq=true` |
+| Speech EQ and dynamics | `broadcast=presence=3:deess=6` | `-af broadcast` with a BNNS activation on supported Macs |
+
+### Scopes and switching
+
+`colorscope` and `cihistogram` emit one JSON object per tick on stderr.
+`rgb128` contains 128 R, 128 G and 128 B counts in that order. Each
+channel sums to the number of pixels in the selected region. Supply
+`x=3:y=7:w=73:h=51` to restrict the region. The API carries 384 little-endian
+u32 counts as frame side data. The Y4M command consumes that attachment for
+the report and leaves the image intact.
+
+`autoswitch` pairs the primary and standby frames before choosing a source.
+Use `on=dark`, `frozen`, `flash`, `cut`, `hud` or `any`. The HUD detector
+looks for a local change in the selected region. Set `idle` for the
+inactivity window, `change` for the change threshold, `dark` for the black
+level and `hold` for the minimum time on standby in ticks. The primary clock
+continues across switches. Both sources must deliver frames while on standby.
+These rules detect visual events. Silence detection is a separate audio job.
+
+### Follow a subject or supply a matte
+
+```sh
+"$B" studio -i camera.y4m -vf 'saliency=size=540x960,person=mode=blur:radius=12' speaker.y4m
+"$B" studio -i camera.y4m -depth focus.y4m -vf 'depth=mode=cutout' subject.y4m
+"$B" studio -i camera.y4m -vf 'visionstab=zoom=1.25:smoothing=0.92:search=12' steady.y4m
+```
+
+`saliency` uses a Vision attention region. `visionstab` estimates translation
+from a Vision flow field. Both use a causal crop, with `zoom` reserving space
+for camera motion and `smoothing` retaining past corrections. There is no
+look-ahead. A change of scene can reset the trajectory. Rolling-shutter
+correction and gyroscope input are outside the translation model.
+
+`person` obtains a foreground confidence mask from Vision. `-depth` takes a
+synchronized 8-bit `Cmono` Y4M focus mask with matching dimensions, rate
+and frame count. Provide 0 for background and 255 for sharp foreground.
+Normalize physical distance or disparity to this convention before use.
+Neither the confidence map nor the heatmap measures distance.
+
+For a direct Metal blur, use `mtldepth=radius=12` in place of
+`depth=mode=blur:radius=12` with a focus stream, or use
+`mtlperson=radius=12` to get the mask from Vision. The shader works directly
+on the two 4:2:0 surfaces. It protects a chroma pair if any of its four
+luma samples is in focus. The mask upload borrows no input memory after
+the call. `depth` and `person` use the portable RGB compositor, which
+also supports cutouts and heatmaps. It uses 16 background-weighted samples in blur mode. `cutout` writes `444alpha`
+and `heatmap` writes `444`. Portable `portrait` can generate a soft matte
+from green dominance or a source alpha channel.
+
+### Detail, orientation and grading
+
+```sh
+"$B" studio -i camera.y4m -vf 'mtlclarity=amount=1.125:peak=22:flip=true' focus.y4m
+"$B" studio -i camera.y4m -vf 'vtrotate=90,cigrade=file=look.cube:reload=true' graded.y4m
+"$B" studio -i sdr.y4m -vf 'mtlautohdr=transfer=pq:peak=1000:white=203' pq.y4m
+"$B" studio -i pq.y4m -vf 'citonemap=transfer=pq:peak=1000' preview.y4m
+```
+
+- `peak` is a focus threshold in 8-bit luma units. Set it to zero to turn
+  off highlighting. `fir15x9` and `mtlfir15x9` take `taps='…'` with 135
+  space-separated signed Q4.12 integers in row order. An identity kernel
+  has 4096 at zero-based index 67 and zero elsewhere. There is no implicit
+  normalization.
+- `mtlfilmgrain` synthesizes seeded AV1 luma grain with constant strength.
+  Use the stateful portable `filmgrain` for coded AV1 or AFGS1 instructions.
+- `orient` and `vtrotate` accept `identity`, `mirror`, `flip`, `180`, `90`,
+  `270`, `transpose` and `transverse`. `edgescale` uses nonnegative
+  interpolation weights along a low-gradient diagonal. Try `vtupscale` for
+  super-resolution at a supported ratio. `percent` specifies the linear ratio
+  in percent. The input and output dimensions must work on the selected device.
+- `cigrade` accepts a 1D RGB `.cube` file with 2 through 65,536 rows per
+  channel, including 705. Write a complete new file and rename it over the
+  old one when `reload=true`. After loading the first valid table, a failed
+  edit leaves the last complete table active. The reader checks the file
+  every frame in this mode. The embedded graph also accepts hot edits.
+- Native video effects start with even progressive limited-range 8-bit
+  4:2:0 Y4M, apart from `citonemap` which takes limited-range 10-bit 4:2:0.
+  `mtlautohdr` expands BT.709 sources to 10-bit PQ or HLG. `citonemap` uses
+  Core Image headroom mapping to return to 8-bit BT.709. The explicit
+  transfer must agree with any source tag. `peak` and `white` use nits.
+  Choose the source's actual peak when mapping to SDR.
+- The Y4M extension `XBMCICP=p:t:m` carries H.273 primaries, transfer and
+  matrix codes. `9:16:9` signals BT.2020 PQ and `9:18:9` signals BT.2020 HLG.
+  Readers that ignore custom X tags may need an explicit color override.
+  These codes do not carry mastering metadata, dynamic tone maps or a
+  receiver's display capabilities.
+
+### Sound and stills on macOS
+
+```sh
+"$B" studio -i mic.wav -af 'voiceisolation=mix=100:hq=true,broadcast=presence=3:deess=6' voice.wav
+"$B" studio -i camera.y4m -vf 'null' -snapshots 30 shot
+```
+
+The WAV chain accepts mono or stereo signed 16-bit PCM. Use either effect
+alone or put isolation first. The host creates a sound isolation Audio Unit
+per channel and compensates for the reported delay. `broadcast` processes
+512-point overlapping windows, links the channels and flushes the last
+partial window. Tune `warmth`, `presence`, `deess`, `threshold`, `suppress`
+and `mix`. Its spectral gains are analytic. There are no downloaded model
+weights or measured suppression guarantees.
+
+`-snapshots N prefix` writes `prefix-0.jpg`, `prefix-N.jpg` and so on. Each
+of two VideoToolbox hardware JPEG sessions holds at most one outstanding
+image. The CLI finishes them in submission order. Previously completed
+JPEGs survive a failure. Use progressive 8-bit 4:2:0 and a positive interval.
+The OS assigns engines.
+
+## Direct integration
+
+Use `media.filter.LiveGraph.new(spec, delay, limits)` with explicit external
+pad labels for a fixed-rate program. Check `inputs()` and `outputs()` once.
+Use `Executor` for variable-rate or look-ahead filters. The graph retains
+filter history, so dedicate an instance to each clock.
+
+```blood
+let g = media.filter.LiveGraph.new("[cam]temporaldenoise,colorscope[out]", 2, limits)?
+if g.process(tick, [ .Video(move incoming) ])? {
+    if g.output(0) is .Some(.Video(v)) {
+        preview(v)
+        inspect_scope(v.side_data)
+    }
+    publish(g.take())
+}
+```
+
+The snippet assumes host callbacks and an owned `incoming` frame. A tick
+must be strictly greater than the previous one. `process` returns false
+while filling the delay. `output_tick()` identifies the released source
+tick. `output(index)` borrows a cached result, so preview and inspection
+do not run the graph again. `take()` transfers ownership and clears the
+current result. Call `drain()` and consume one ready batch per call until
+it returns false, then `reset()` before reusing the graph. A failed
+processor or a discontinuity also requires reset.
+
+Name a grade `lut1d@cam` and initialize it with `data` containing a valid
+`LUT_1D_SIZE` table. After the first successful tick, call
+`g.set_lut1d("cam", text)?` between frames. Queued frames keep their old
+grade. `max_interleave_packets` bounds the tick count and `max_output_bytes`
+bounds the total queued frame and attachment bytes. Processing a graph once
+per tick does not eliminate allocations for split branches, format changes
+or a delay queue.
+
+For asynchronous capture, run `media.filter.run_capture` on a worker with
+bounded input and output channels of `CaptureTick`. A producer may use
+`try_send` and handle a rejected tick immediately. Close the input to drain
+or close the output to cancel delivery. Release both channels after joining.
+The worker filters integer YUV planes without a BGRA intermediary where the
+filter supports that layout. Chroma sample pairs stay together when mirrored.
+
+For Mac callbacks compile [Camera.h](../apps/blood-media/native/Camera.h)
+with `studio.m` and the host framework list. Submit IOSurface-backed
+`420v`, `420f`, `x420` or `xf20` buffers with monotonically increasing
+timestamps. Match each instance to a fixed source format. A full queue
+rejects the submit without invoking completion. Accepted jobs retain the
+source and complete in order. Pass `cut=YES` at a discontinuity and retain
+a result if it must outlive the callback. A null result indicates a processor
+failure. The adapter does not open a camera. Unsupported combinations of
+temporal filtering and sample layout fail at configuration.
+
+Native chains can pass adjacent compatible operations through Core Video
+surfaces. Y4M I/O, portable filters, motion analyses and external masks have
+CPU boundaries. Metal histograms transfer a small result to the host.
+No API promises that each stage runs on a specific GPU, media block, matrix
+coprocessor or Neural Engine.
+
+## Build and validation
+
+The workspace needs no additional packages. macOS builds use the installed
+Apple SDK. The host checks availability at build time and at runtime.
+
+| Capability | Requirement |
+|---|---|
+| Vision optical flow and foreground segmentation | macOS 11 and 12 respectively |
+| VideoToolbox rotation and Audio Unit sound isolation | macOS 13 or later |
+| Core Image headroom mapping and high-quality isolation | macOS 15 or later |
+| VideoToolbox temporal denoise and low-latency super-resolution | macOS 26 SDK and runtime with a supported device and configuration |
+| Metal detail, scaling, grain, histogram and HDR | Compatible Metal device and texture formats |
+| OBS AirPlay | Optional macOS 14+ module, OBS SDK and a selected external screen |
+
+The host uses the [VideoToolbox frame processor](https://developer.apple.com/documentation/videotoolbox/vtframeprocessor),
+[Vision optical flow](https://developer.apple.com/documentation/vision/vngenerateopticalflowrequest),
+[Core Image](https://developer.apple.com/documentation/coreimage),
+[Metal Performance Shaders](https://developer.apple.com/documentation/metalperformanceshaders)
+and [Audio Unit sound isolation](https://developer.apple.com/documentation/audiotoolbox/kaudiounitsubtype_ausoundisolation).
+Explicit processor selection does not request a private driver or require
+any system modifications.
+
+```sh
+blood check && blood test && blood lint
+# macOS checks use a compiled CLI and generated media
+make -C apps/blood-media/tests test
+make -C apps/blood-media/tests hardware
+make -C apps/blood-media/obs test
+```
+
+The hardware suite compares GPU results with portable kernels, checks
+timestamp and EOF handling, verifies signal tags, decodes stills and checks
+audio alignment. Device-dependent skips report `Unsupported`. The
+[OBS test instructions](../apps/blood-media/obs/README.md#build-and-check)
+cover a separate headless runtime. Test the selected receiver and its
+negotiated format before relying on HDR or 60 fps on air. A synthetic ramp,
+motion sequence or aligned WAV test cannot establish latency, visual quality
+or speech suppression on a particular production feed.

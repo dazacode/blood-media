@@ -262,8 +262,14 @@ func testScaleAndHdr() throws {
                   zip(row, row.dropFirst()).allSatisfy { $0 <= $1 }, "ringing on a luma step")
     }
 
-    let y = Data((0..<(w*h)).map { i in UInt8(16 + (i % w) * 219 / (w-1)) })
-    try movie("ramp.y4m",w,h,"420mpeg2",[y+chroma])
+    var ramp = Data(capacity: w * h)
+    for _ in 0..<h {
+        for x in 0..<w {
+            let level = 16 + (x * 219) / (w - 1)
+            ramp.append(UInt8(level))
+        }
+    }
+    try movie("ramp.y4m", w, h, "420mpeg2", [ramp + chroma])
     func words(_ b: [UInt8]) -> [Int] {
         stride(from:0,to:b.count,by:2).map { Int(b[$0]) + 256 * Int(b[$0+1]) }
     }

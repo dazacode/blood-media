@@ -702,6 +702,19 @@ test "AC-3 encoder supports 44.1 kHz Bresenham padding, 32 kHz, 3.0/4.0/Quad/5.0
         let (_, hdr) = dec_l.decode_frame(pkt.view_of(), media.core.Timestamp {}, [])?
         assert hdr.channels().to_u64() == nch && hdr.bitrate_kbps == rates[li] / 1000
     }
+
+    // WAVE 4.1 (L, R, C, LFE, BC) and Quad+LFE use distinct speaker orders.
+    let (mode, lfe, map) = ac3_encode_layout_map(.Mask { channels: 5, mask: 0x10F })?
+    assert mode == 5 && lfe
+    assert map[0] == 0 && map[1] == 2 && map[2] == 1 && map[3] == 4 && map[4] == 3
+    let (pair, sub, order) = ac3_encode_layout_map(.Mask { channels: 5, mask: 0x60B })?
+    assert pair == 6 && sub && order[2] == 3 && order[3] == 4 && order[4] == 2
+    let (rear, with_sub, src) = ac3_encode_layout_map(.Mask { channels: 4, mask: 0x10B })?
+    assert rear == 4 && with_sub && src[2] == 3 && src[3] == 2
+    let (three, no_sub, direct) = ac3_encode_layout_map(.Mask { channels: 3, mask: 0x103 })?
+    assert three == 4 && !no_sub && direct[2] == 2
+    assert (try ac3_encode_layout_map(.Mask { channels: 5, mask: 0x3F })) is .Err(.Unsupported)
+    assert (try ac3_encode_layout_map(.Mask { channels: 6, mask: 0x137 })) is .Err(.Unsupported)
 }
 
 test "AC-3 encoder rejects unsupported rates, layouts, limits, and truncated inputs cleanly" {
@@ -770,18 +783,4 @@ test "AC-3 encoder seeded fuzz produces valid CRC-1/CRC-2 decodable syncframes" 
     ac3_verify_crc1_crc2(pkt.view_of())?
     let hdr = Ac3Header.parse(pkt.view_of(), lim)?
     assert hdr.sample_rate == sr && hdr.channels().to_u64() == nch
-}
-
-test "AC-3 speaker masks distinguish back center from a surround pair and preserve LFE" {
-    let (mode, lfe, map) = ac3_encode_layout_map(.Mask { channels: 5, mask: 0x10F })?
-    assert mode == 5 && lfe
-    assert map[0] == 0 && map[1] == 2 && map[2] == 1 && map[3] == 4 && map[4] == 3
-    let (pair, sub, order) = ac3_encode_layout_map(.Mask { channels: 5, mask: 0x60B })?
-    assert pair == 6 && sub && order[2] == 3 && order[3] == 4 && order[4] == 2
-    let (rear, with_sub, src) = ac3_encode_layout_map(.Mask { channels: 4, mask: 0x10B })?
-    assert rear == 4 && with_sub && src[2] == 3 && src[3] == 2
-    let (three, no_sub, direct) = ac3_encode_layout_map(.Mask { channels: 3, mask: 0x103 })?
-    assert three == 4 && !no_sub && direct[2] == 2
-    assert (try { ac3_encode_layout_map(.Mask { channels: 5, mask: 0x3F })? }) is .Err(.Unsupported)
-    assert (try { ac3_encode_layout_map(.Mask { channels: 6, mask: 0x137 })? }) is .Err(.Unsupported)
 }

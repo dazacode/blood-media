@@ -742,6 +742,25 @@ test "SIMD CELT MDCT and IMDCT match reference and allocate zero heap" {
         for t in 0..(2 * n) {
             assert test_abs_f64(got_inv[t] - ref_inv[t]) < 1.0e-11
         }
+        // Short blocks add over the previous tail in place. Long blocks
+        // consume and replace a separate tail at the end of decode memory.
+        let base = 7u64
+        let tail = base + n
+        let prev = if n == CELT_SHORT_MDCT_SIZE { base } else { tail }
+        let pad = (n - CELT_OVERLAP) >> 1
+        let out = celt_zeros_f64(tail + CELT_OVERLAP + 1)
+        for t in 0..CELT_OVERLAP { out[prev + t] = sig[t] }
+        celt_imdct_ola_simd(got_inv, pad, n, mut out, base, tail, prev)
+        for t in 0..CELT_OVERLAP {
+            let mix = sig[t] + CELT_WINDOW120[t] * ref_inv[pad + t]
+            let next = CELT_WINDOW120[CELT_OVERLAP - 1 - t] * ref_inv[pad + n + t]
+            assert test_abs_f64(out[base + t] - mix) < 1.0e-11
+            assert test_abs_f64(out[tail + t] - next) < 1.0e-11
+        }
+        for t in CELT_OVERLAP..n {
+            assert test_abs_f64(out[base + t] - ref_inv[pad + t]) < 1.0e-11
+        }
+        assert out[base - 1] == 0.0 && out[tail + CELT_OVERLAP] == 0.0
         celt_mdct_zero_alloc_check(plan, sig, mut got_fwd, mut got_inv, mut sc)
     }
 }

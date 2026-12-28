@@ -910,19 +910,22 @@ priv fn celt_mdct_inv_simd(
     }
 }
 
-/// SIMD `f64x4` FMA overlap-add for long CELT IMDCT (`y` already scaled by 1.0).
-// Proof: upfront guard bounds `y[pad..pad+n+120]`, `dm[syn_base..syn_base+n]`, and `dm[ov_base..ov_base+120]`.
+/// Window a CELT IMDCT block, add its saved overlap and store the next tail.
+/// Short blocks read the overlap at syn_base. Long blocks read it at ov_base.
+// Proof: n is 120..960, pad is (n - 120) / 2 and all offsets are bounded
+// decoder indices. The guard covers the input, output and both overlap ranges.
 @overflow(wrap)
-priv fn celt_imdct_long_ola_simd(
+priv fn celt_imdct_ola_simd(
     y: [f64],
     pad: u64,
     n: u64,
     mut dm: [f64],
     syn_base: u64,
     ov_base: u64,
+    prev_base: u64,
 ) {
     let overlap = CELT_OVERLAP
-    if y.len() < pad + n + overlap || dm.len() < syn_base + n || dm.len() < ov_base + overlap || n < overlap {
+    if y.len() < pad + n + overlap || dm.len() < syn_base + n || dm.len() < ov_base + overlap || dm.len() < prev_base + overlap || n < overlap {
         return
     }
     let w_fwd = CELT_WINDOW120
@@ -931,7 +934,7 @@ priv fn celt_imdct_long_ola_simd(
     while t < overlap {
         let w = std.simd.f64x4.load_slice(w_fwd, t)
         let yv = std.simd.f64x4.load_slice(y, pad + t)
-        let ov = std.simd.f64x4.load_slice(dm, ov_base + t)
+        let ov = std.simd.f64x4.load_slice(dm, prev_base + t)
         std.simd.f64x4.store_slice(std.simd.f64x4.fma(w, yv, ov), mut dm, syn_base + t)
         t += 4u64
     }

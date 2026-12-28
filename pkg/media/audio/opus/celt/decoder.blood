@@ -256,7 +256,7 @@ priv fn celt_compute_inv_mdcts(
             let syn_base = dm_base + CELT_DECODE_BUFFER_SIZE - n
             let ov_base = dm_base + CELT_DECODE_BUFFER_SIZE
             let dm_s = d.decode_mem.slice_mut(0, dm_len)
-            celt_imdct_long_ola_simd(y, pad, n, mut dm_s, syn_base, ov_base)
+            celt_imdct_ola_simd(y, pad, n, mut dm_s, syn_base, ov_base, ov_base)
         }
         d.mdct_scratch.y = move y_buf
         return
@@ -264,8 +264,6 @@ priv fn celt_compute_inv_mdcts(
 
     let x_s = d.scratch_im_x.slice_mut(0, n + overlap)
     let sp_s = d.scratch_im_spec.slice_mut(0, n2)
-    let win = CELT_WINDOW120
-    let win_rev = CELT_WINDOW120_REV
     for c in 0u64..cc {
         for i in 0u64..overlap {
             x_s[i] = 0.0
@@ -276,21 +274,8 @@ priv fn celt_compute_inv_mdcts(
             }
             celt_mdct_inv_simd(d.mdct_plans[plan_idx], sp_s, mut y, mut d.mdct_scratch)
             let base = b * n2
-            let t: u64 = 0u64
-            while t < overlap {
-                let w = std.simd.f64x4.load_slice(win, t)
-                let yv = std.simd.f64x4.load_slice(y, pad + t)
-                let xv = std.simd.f64x4.load_slice(x_s, base + t)
-                std.simd.f64x4.store_slice(std.simd.f64x4.fma(w, yv, xv), mut x_s, base + t)
-                t += 4u64
-            }
-            let t3: u64 = 0u64
-            while t3 < overlap {
-                let w = std.simd.f64x4.load_slice(win_rev, t3)
-                let yv = std.simd.f64x4.load_slice(y, pad + n2 + t3)
-                std.simd.f64x4.store_slice(w * yv, mut x_s, base + n2 + t3)
-                t3 += 4u64
-            }
+            // Short blocks consume the preceding block's tail in place.
+            celt_imdct_ola_simd(y, pad, n2, mut x_s, base, base + n2, base)
         }
         let dm_base = c * stride
         let syn_base = dm_base + CELT_DECODE_BUFFER_SIZE - n

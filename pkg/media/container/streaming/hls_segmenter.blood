@@ -960,6 +960,12 @@ priv fn hls_populate_video_stream_from_cache(
     }
 }
 
+priv fn hls_shift_timestamp(value: i64, offset: i64) -> i64 fails { media.core.Error } {
+    std.i64.checked_add(value, offset) catch {
+        std.Overflow { .. } => fail media.core.Error.LimitExceeded
+    }
+}
+
 priv fn hls_mux_fmp4_segment(
     mut s: HlsSegmenter,
     next_cut_ts: Option<(u32, i64)>,
@@ -968,15 +974,19 @@ priv fn hls_mux_fmp4_segment(
     // Start its first decode at zero, keeping the same shift across tracks
     // and fragments. Separate renditions must keep their shared origin.
     if s.fmp4_common_shift_us.is_none() {
-        let rebase = s.config.mode is .Event
-            && s.tracks.len() == 2 && s.tracks[0].info.codec is .Hevc
-            && s.tracks[1].info.codec is .Aac
+        let rebase = if s.config.mode is .Event && s.tracks.len() == 2 && s.primary_video is .Some(vi) {
+            let ai: u64 = if vi == 0 { 1 } else { 0 }
+            s.tracks[vi.to_u64()].info.codec is .Hevc && s.tracks[ai].info.codec is .Aac
+        } else {
+            false
+        }
         let min_us: i64 = if rebase && !s.pending.is_empty() { s.pending[0].dts_us } else { 0 }
         for i in 0..s.pending.len() {
             if s.pending[i].dts_us < min_us {
                 min_us = s.pending[i].dts_us
             }
         }
+        if min_us == std.i64.MIN { fail .LimitExceeded }
         s.fmp4_common_shift_us = .Some(-min_us)
     }
     let shift_us = s.fmp4_common_shift_us ?? 0
@@ -1028,8 +1038,8 @@ priv fn hls_mux_fmp4_segment(
             }
             if shift_us != 0 {
                 let shift_tb = media.core.rescale_ts(shift_us, HLS_TIME_BASE_US, tb, .NearHalfUp)?
-                if out_pkt.timing.pts is .Some(p) { out_pkt.timing.pts = .Some(p + shift_tb) }
-                if out_pkt.timing.dts is .Some(d) { out_pkt.timing.dts = .Some(d + shift_tb) }
+                if out_pkt.timing.pts is .Some(p) { out_pkt.timing.pts = .Some(hls_shift_timestamp(p, shift_tb)?) }
+                if out_pkt.timing.dts is .Some(d) { out_pkt.timing.dts = .Some(hls_shift_timestamp(d, shift_tb)?) }
             }
             if s.primary_video == .Some(out_pkt.stream_index) {
                 if s.video_cache is .Some(vc) {

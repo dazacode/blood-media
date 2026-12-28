@@ -1,4 +1,4 @@
-// Kernel: downmix_51_to_stereo_f64x4_simd, fused_f32p_51_to_f32le_stereo_simd, and fused_f32p_51_to_s16le_stereo_simd vectorize BS.775 downmix and PCM packing via f64x4/f32x8 FMA.
+// Kernel: downmix_51_to_stereo_f64x4_simd, fused_f32p_51_to_f32le_stereo_simd, and fused_f32p_51_to_s16le_stereo_simd vectorize BS.775 downmix with F64 precision for S16 output.
 // Reference: pkg/media/resample/convert.blood#downmix_to_stereo_scalar
 // Test: pkg/media/resample/convert_tests.blood#SIMD downmix and fused F32p conversion match scalar reference
 namespace media.resample
@@ -249,8 +249,15 @@ priv fn quantize_s16x8(v: simd<f32, 8>) -> [i32; 8] {
     std.simd.i32x8.to_array(std.simd.i32x8.wrapping_add(whole, adjust))
 }
 
-/// Fused `.F32p` 5.0/5.1 -> interleaved `.S16` stereo LE BS.775 downmix via AVX2+FMA `f32x8`
-/// and `i16x8.store` (zero intermediate `Vec<f64>` allocations).
+/// Widen all four F32 samples before applying the center and surround gains.
+@inline
+priv fn load_f32p_f64x4(plane: [u8], off: u64) -> simd<f64, 4> {
+    let a = std.simd.f32x4.to_array(std.simd.f32x4.load(plane, off))
+    std.simd.f64x4.from_array([a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64()])
+}
+
+/// Fused F32p 5.0/5.1 to interleaved S16LE. Preserve the scalar order of
+/// operations so a change in block size cannot move a sample across a tie.
 // Proof: entry guard confirms every input plane has `>= frames * 4` bytes and `dst.len() >= frames * 4`.
 @overflow(wrap)
 priv fn fused_f32p_51_to_s16le_stereo_simd(
@@ -268,38 +275,21 @@ priv fn fused_f32p_51_to_s16le_stereo_simd(
     {
         return
     }
-    let g = std.simd.f32x8.splat(RS_INV_SQRT2_F32)
+    let g = std.simd.f64x4.splat(0.70710678118654752440)
     let i: u64 = 0
-    while i + 8 <= frames {
+    while i + 4 <= frames {
         let off = i << 2
-        let cv = std.simd.f32x8.load(fc, off) * g
-        let lv = std.simd.f32x8.fma(std.simd.f32x8.load(ls, off), g, std.simd.f32x8.load(fl, off) + cv)
-        let rv = std.simd.f32x8.fma(std.simd.f32x8.load(rs, off), g, std.simd.f32x8.load(fr, off) + cv)
-        // Fast finite check: `(v - v) == 0.0` for all finite floats, `NaN` for NaN/Inf.
-        let finite_chk = std.simd.f32x8.reduce_add((lv - lv) + (rv - rv))
-        if finite_chk == 0.0f32 {
-            let ql = quantize_s16x8(lv)
-            let qr = quantize_s16x8(rv)
-            let p0 = std.simd.i16x8.from_array([
-                ql[0].to_i16(), qr[0].to_i16(), ql[1].to_i16(), qr[1].to_i16(),
-                ql[2].to_i16(), qr[2].to_i16(), ql[3].to_i16(), qr[3].to_i16(),
-            ])
-            let p1 = std.simd.i16x8.from_array([
-                ql[4].to_i16(), qr[4].to_i16(), ql[5].to_i16(), qr[5].to_i16(),
-                ql[6].to_i16(), qr[6].to_i16(), ql[7].to_i16(), qr[7].to_i16(),
-            ])
-            std.simd.i16x8.store(p0, mut dst, off)
-            std.simd.i16x8.store(p1, mut dst, off + 16)
-        } else {
-            let la = std.simd.f32x8.to_array(lv)
-            let ra = std.simd.f32x8.to_array(rv)
-            for k in 0..8u64 {
-                let lo = round_clamp_s16_bits(la[k].to_f64())
-                let hi = round_clamp_s16_bits(ra[k].to_f64())
-                std.bytes.store_u32_le_slice(mut dst, (i + k) << 2, lo | (hi << 16))
-            }
+        let cv = load_f32p_f64x4(fc, off) * g
+        let lv = (load_f32p_f64x4(fl, off) + cv) + load_f32p_f64x4(ls, off) * g
+        let rv = (load_f32p_f64x4(fr, off) + cv) + load_f32p_f64x4(rs, off) * g
+        let left = std.simd.f64x4.to_array(lv)
+        let right = std.simd.f64x4.to_array(rv)
+        for k in 0..4u64 {
+            let lo = round_clamp_s16_bits(left[k])
+            let hi = round_clamp_s16_bits(right[k])
+            std.bytes.store_u32_le_slice(mut dst, (i + k) << 2, lo | (hi << 16))
         }
-        i += 8
+        i += 4
     }
     while i < frames {
         let off = i << 2

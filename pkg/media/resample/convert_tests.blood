@@ -376,8 +376,7 @@ test "SIMD downmix and fused F32p conversion match scalar reference" {
     for i in 0u64..(frames * 2) {
         let a = std.bytes.load_i16_le(out_s16.planes[0].view_of(), i * 2).to_i32()
         let b = std.bytes.load_i16_le(ref_s16[0].view_of(), i * 2).to_i32()
-        let diff = if a >= b { a - b } else { b - a }
-        assert diff <= 1
+        assert a == b
     }
 
     // SIMD interleaved F32 stereo unpack matches scalar `read_pcm_sample` (including NaN and tail).
@@ -423,5 +422,21 @@ test "SIMD S16 quantization matches scalar rounding at negative half steps and t
         let want = round_clamp_s16_bits(left[i]) | (round_clamp_s16_bits(right[i]) << 16)
         assert std.bytes.load_u32_le(stereo, i * 4) == want
         assert std.bytes.load_u32_le(downmix, i * 4) == want
+    }
+
+    // This cancellation rounds to 4739 if the mix is narrowed to F32 before
+    // the S16 quantizer. Repeat through multiple SIMD blocks and the tail.
+    let front = Vec.with_capacity<f64>(n)
+    let center = Vec.with_capacity<f64>(n)
+    let surround = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        front.push(0.6241489052772522)
+        center.push(-0.32055428624153137)
+        surround.push(-0.35761964321136475)
+    }
+    let src = from_planar([move front, move center, move surround], .F32p, .Little, media.core.Limits.default())?
+    fused_f32p_51_to_s16le_stereo_simd(src[0], src[0], src[1], src[2], src[2], mut downmix, n)
+    for i in 0..(n * 2) {
+        assert std.bytes.load_i16_le(downmix, i * 2) == 4_738
     }
 }

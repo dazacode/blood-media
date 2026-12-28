@@ -17,7 +17,8 @@ pub struct LiveGraph {
     priv handler: StandardHandler
     priv last: Option<u64> = .None
     priv delay: u64
-    priv pending: Vec<LiveBatch>
+    // Rotate queue slots without moving a delay window full of frame owners on every tick.
+    priv pending: std.VecDeque<LiveBatch>
     priv bytes: u64 = 0
     priv current: Vec<LiveBatch>
     priv ended: bool = false
@@ -59,7 +60,7 @@ pub fn LiveGraph.new(spec: str, delay: u32, limits: media.core.Limits) -> LiveGr
     }
     LiveGraph {
         inputs: move resolved.inputs, outputs: move resolved.outputs, executor: move executor
-        handler: StandardHandler.new(), delay: delay.to_u64(), pending: [], current: []
+        handler: StandardHandler.new(), delay: delay.to_u64(), pending: std.VecDeque.new(), current: []
     }
 }
 
@@ -102,15 +103,14 @@ priv fn live_process_tick(
     }
     let budget = fv_checked_add(graph.bytes, bytes)?
     media.core.check_byte_limit(budget, graph.executor.limits.max_output_bytes)?
-    graph.pending.push(LiveBatch { tick, bytes, frames: move frames })
+    graph.pending.push_back(LiveBatch { tick, bytes, frames: move frames })
     graph.bytes = budget
     graph.last = .Some(tick)
 }
 
 priv fn live_advance(mut graph: LiveGraph) -> bool {
     graph.current.clear()
-    if graph.pending.is_empty() { return false }
-    let .Some(ready) = graph.pending.try_remove(0) else { return false }
+    let .Some(ready) = graph.pending.pop_front() else { return false }
     graph.bytes -= ready.bytes
     graph.current.push(move ready)
     true

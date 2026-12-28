@@ -75,3 +75,51 @@ test "live grade edits use filter instance names, preserve the delay queue and r
     let .Some(.Video(b)) = g.output(0) else { assert false; return }
     assert b.planes[0][0] == 255
 }
+
+test "a delayed program wraps queue storage, releases by source tick and forgets a partial drain on reset" {
+    let lim = media.core.Limits.strict()
+    let g = LiveGraph.new("[cam]null[program]", 17, lim)?
+    for i in 0u64..123 {
+        let tick = i * 3 + 1
+        let ready = g.process(tick, [.Video(live_gray(2, 2, i.to_u8(), tick.to_i64()))])?
+        assert ready == (i >= 17)
+        if ready {
+            let .Some(.Video(img)) = g.output(0) else { assert false; return }
+            assert img.planes[0][3] == (i - 17).to_u8()
+            assert g.output_tick() == .Some(tick - 51)
+            assert g.take().len() == 1
+        }
+    }
+    for i in 106u64..112 {
+        assert g.drain()?
+        assert g.output_tick() == .Some(i * 3 + 1)
+    }
+    g.reset()
+    assert g.output(0).is_none() && g.output_tick().is_none()
+    assert !g.process(0, [.Video(live_gray(2, 2, 9, 0))])?
+    assert g.drain()? && g.output_tick() == .Some(0)
+    assert !g.drain()? && g.output(0).is_none()
+}
+
+test "fuzz delay at queue capacity and reset boundaries" (_seed: u64, mut random: std.Tape) {
+    let delay = random.pick(12).to_u32()
+    let count = 1u64 + random.pick(24)
+    let opts = media.core.Limits.strict()
+    opts.max_interleave_packets = delay.to_u64() + 1
+    let g = LiveGraph.new("[in]null[out]", delay, opts)?
+    let next = 0u64
+    for i in 0..count {
+        assert (try g.process(i, [])).is_err()
+        let ready = g.process(i, [.Video(live_gray(2, 2, i.to_u8(), i.to_i64()))])?
+        if ready {
+            assert g.output_tick() == .Some(next)
+            next += 1
+        }
+    }
+    while g.drain()? {
+        assert g.output_tick() == .Some(next)
+        next += 1
+    }
+    assert next == count
+    assert (try LiveGraph.new("[in]null[out]", delay + 1, opts)).is_err()
+}

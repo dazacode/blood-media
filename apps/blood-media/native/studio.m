@@ -9,6 +9,7 @@
 #include <math.h>
 #import "Camera.h"
 #import "Luma.h"
+#import "CameraInput.h"
 
 enum { Temporal = 1, Upscale, Rotate, People, Subject, Histogram, Flow, Curves, HdrToSdr, Detail, Convolve, Grain, Edge, SdrToHdr, DepthBlur, PersonBlur, MetalTemporal };
 enum { MAX_EFFECTS = 32 };
@@ -537,8 +538,8 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
 }
 @end
 
-// AVCapture supplies an IOSurface. Keep the producer and GPU work on
-// different queues, with a hard cap on both pending ticks and retained output.
+// Keep the producer and image processing on different queues, with a
+// hard cap on both pending ticks and retained output.
 @implementation BMediaCamera {
     BMediaEffect *_temporal;
     BMLuma *_detail;
@@ -547,7 +548,8 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
     CVPixelBufferPoolRef _pool;
     NSDictionary *_limit;
     uint32_t _width, _height;
-    OSType _format;
+    OSType _sourceFormat, _format;
+    CVPixelBufferRef _staging;
     CMTime _last;
     BOOL _interrupted;
 }
@@ -557,8 +559,9 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
     if (!self || !o.width || !o.height || ((o.width | o.height) & 1) ||
         o.width > 8192 || o.height > 8192 || o.strength > 100 ||
         o.clarityQ10 < -1024 || o.clarityQ10 > 4096) return nil;
-    _format = o.pixelFormat ?: nv12;
-    if (!planeCodes(_format).bits || o.denoise > BMediaDenoiseMetal ||
+    _sourceFormat = o.pixelFormat ?: nv12;
+    _format = cameraSurface(_sourceFormat);
+    if (!_format || o.denoise > BMediaDenoiseMetal ||
         (o.strength && o.denoise == BMediaDenoiseOff) ||
         (o.threshold && o.denoise != BMediaDenoiseMetal)) return nil;
     _width = o.width;
@@ -595,6 +598,12 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
 #endif
     }
     if (!_detail && !_temporal) return nil;
+    // Both denoisers own their history. The worker may overwrite the
+    // staging surface after each completed render.
+    if (_sourceFormat != _format) {
+        _staging = image(_width, _height, _format, nil);
+        if (!_staging) return nil;
+    }
     _queue = dispatch_queue_create("media.blood.camera", DISPATCH_QUEUE_SERIAL);
     _capacity = dispatch_semaphore_create(3);
     _limit = @{(id)kCVPixelBufferPoolAllocationThresholdKey:@6};
@@ -610,11 +619,20 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
     return self;
 }
 
+- (OSType)outputPixelFormat { return _format; }
+
 - (void)dealloc {
+    if (_staging) CVPixelBufferRelease(_staging);
     if (_pool) CVPixelBufferPoolRelease(_pool);
 }
 
 - (BOOL)render:(CVPixelBufferRef)src into:(CVPixelBufferRef)dst time:(CMTime)pts cut:(BOOL)cut {
+    if (_staging) {
+        if (!importCamera(src, _staging)) return NO;
+        CVBufferRemoveAllAttachments(_staging);
+        CVBufferPropagateAttachments(src, _staging);
+        src = _staging;
+    }
     CVBufferRemoveAllAttachments(dst);
     CVBufferPropagateAttachments(src, dst);
     if (_temporal) {
@@ -644,9 +662,9 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
 
 - (BOOL)submit:(CVPixelBufferRef)image time:(CMTime)pts cut:(BOOL)cut completion:(BMediaCameraCompletion)completion {
     if (!image || !completion || !CMTIME_IS_NUMERIC(pts) ||
-        CVPixelBufferGetPixelFormatType(image) != _format || !CVPixelBufferGetIOSurface(image) ||
+        CVPixelBufferGetPixelFormatType(image) != _sourceFormat || (!_staging && !CVPixelBufferGetIOSurface(image)) ||
         CVPixelBufferGetWidth(image) != _width || CVPixelBufferGetHeight(image) != _height ||
-        CVPixelBufferGetPlaneCount(image) != 2 ||
+        CVPixelBufferGetPlaneCount(image) != (_staging ? (cameraPlanar(_sourceFormat) ? 3 : 0) : 2) ||
         dispatch_semaphore_wait(_capacity, DISPATCH_TIME_NOW)) return NO;
 
     CVPixelBufferRetain(image);

@@ -1,4 +1,4 @@
-// Synthetic bi-planar camera buffers only. No device, OBS process or files required.
+// Synthetic camera buffers only. No device, OBS process or files required.
 #import "../native/Camera.h"
 #include <assert.h>
 
@@ -231,8 +231,99 @@ static void testLayout(OSType format, int depth, BOOL full) {
     testHistory(format, depth);
 }
 
-static void testTemporal(void) {
-    BMediaCameraOptions cfg = {.width=1280, .height=720, .denoise=BMediaDenoiseVideoToolbox, .strength=75, .clarityQ10=192, .peak=15, .flip=YES};
+// Pack a synthetic camera row independently of the importer. Width 34
+// exercises both stride padding and a short final v210 group.
+static void fillCameraInput(CVPixelBufferRef frame, int depth, int tick) {
+    const OSType format = CVPixelBufferGetPixelFormatType(frame);
+    int w = (int)CVPixelBufferGetWidth(frame), h = (int)CVPixelBufferGetHeight(frame);
+    assert(!CVPixelBufferLockBaseAddress(frame, 0));
+    for (int j = 0; j < h; ++j) {
+        uint16_t y[w], c[2*w];
+        for (int x = 0; x < w; ++x) y[x] = pattern(depth, NO, 0, x, j + tick);
+        for (int x = 0; x < 2*w; ++x) c[x] = pattern(depth, NO, 1, x, j + tick + 29);
+        if (CVPixelBufferIsPlanar(frame)) {
+            for (int p = 0; p < 3; ++p) {
+                if (p && j >= h/2) continue;
+                uint8_t *row = CVPixelBufferGetBaseAddressOfPlane(frame, p);
+                row += j * CVPixelBufferGetBytesPerRowOfPlane(frame, p);
+                for (int x = 0; x < (p ? w/2 : w); ++x) row[x] = p ? c[2*x+p-1] : y[x];
+            }
+            continue;
+        }
+        uint8_t *row = CVPixelBufferGetBaseAddress(frame) + j * CVPixelBufferGetBytesPerRow(frame);
+        if (format == 'v210') {
+            uint32_t *words = (uint32_t *)row;
+            for (int x = 0; x < w; x += 6) {
+                *words++ = (c[x] >> 6) | (y[x] << 4) | ((uint32_t)c[x+1] << 14);
+                *words++ = (y[x+1] >> 6) | (x+2 < w ? (c[x+2] << 4) | ((uint32_t)y[x+2] << 14) : 0);
+                if (x+2 < w) *words++ = (c[x+3] >> 6) | (y[x+3] << 4) | (x+4 < w ? (uint32_t)c[x+4] << 14 : 0);
+                if (x+4 < w) *words++ = (y[x+4] >> 6) | (c[x+5] << 4) | ((uint32_t)y[x+5] << 14);
+            }
+            continue;
+        }
+        for (int x = 0; x < w; ++x) {
+            switch (format) {
+                case 'L008': row[x] = y[x]; break;
+                case 'L010': ((uint16_t *)row)[x] = y[x]; break;
+                case '2vuy': row[2*x] = c[x]; row[2*x+1] = y[x]; break;
+                case 'yuvs':
+                case 'yuvf': row[2*x] = y[x]; row[2*x+1] = c[x]; break;
+                case 'v216': ((uint16_t *)row)[2*x] = c[x]; ((uint16_t *)row)[2*x+1] = y[x]; break;
+                case 'v308': row[3*x] = c[2*x+1]; row[3*x+1] = y[x]; row[3*x+2] = c[2*x]; break;
+                case 'v410': ((uint32_t *)row)[x] = (c[2*x] >> 4) | (y[x] << 6) | ((uint32_t)c[2*x+1] << 16); break;
+                default: assert(0);
+            }
+        }
+    }
+    assert(!CVPixelBufferUnlockBaseAddress(frame, 0));
+}
+
+static void testCameraInput(OSType input, OSType output, int depth) {
+    BMediaCameraOptions cfg = {.width=34, .height=18, .pixelFormat=input, .flip=YES,
+                               .denoise=BMediaDenoiseMetal, .strength=75};
+    BMediaCamera *stream = [[BMediaCamera alloc] initWithOptions:cfg];
+    assert(stream && stream.outputPixelFormat == output);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    for (int tick = 0; tick < 2; ++tick) {
+        CVPixelBufferRef frame = NULL;
+        assert(!CVPixelBufferCreate(NULL, 34, 18, input, NULL, &frame));
+        fillCameraInput(frame, depth, tick);
+        if (tick == 0) CVBufferSetAttachment(frame, kCVImageBufferColorPrimariesKey,
+                                            kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+        assert([stream submit:frame time:CMTimeMake(tick,60) cut:YES completion:^(CVPixelBufferRef out, CMTime time) {
+            assert(out && CVPixelBufferGetPixelFormatType(out) == output && CVPixelBufferGetIOSurface(out));
+            assert(CVBufferHasAttachment(out, kCVImageBufferColorPrimariesKey) == (tick == 0));
+            assert(!CVPixelBufferLockBaseAddress(out, kCVPixelBufferLock_ReadOnly));
+            for (int p = 0; p < 2; ++p) {
+                const uint8_t *ptr = CVPixelBufferGetBaseAddressOfPlane(out,p);
+                int columns = (int)CVPixelBufferGetWidthOfPlane(out,p) * (p ? 2 : 1);
+                int rows = (int)CVPixelBufferGetHeightOfPlane(out,p);
+                assert(columns == (p && (input == 'v308' || input == 'v410') ? 68 : 34));
+                assert(rows == (p && (output == '420v' || output == '420f' || output == 'xf20') ? 9 : 18));
+                for (int y = 0; y < rows; ++y) {
+                    for (int x = 0; x < columns; ++x) {
+                        int ix = p ? columns - 2 - (x & ~1) + x%2 : columns - 1 - x;
+                        int expected = p && (input == 'L008' || input == 'L010') ? (depth == 8 ? 128 : 32768) :
+                                       pattern(depth, NO, p, ix, y + tick + 29*p);
+                        int value = depth > 8 ? ((const uint16_t *)ptr)[x] : ptr[x];
+                        if (value != expected)
+                            fprintf(stderr, "input=%x plane=%d (%d,%d) got %d, expected %d\n", input, p, x, y, value, expected);
+                        assert(value == expected);
+                    }
+                    ptr += CVPixelBufferGetBytesPerRowOfPlane(out,p);
+                }
+            }
+            assert(!CVPixelBufferUnlockBaseAddress(out, kCVPixelBufferLock_ReadOnly));
+            dispatch_semaphore_signal(done);
+        }]);
+        CVPixelBufferRelease(frame);
+        waitFor(done);
+    }
+}
+
+static void testTemporal(BOOL planar) {
+    BMediaCameraOptions cfg = {.width=1280, .height=720, .pixelFormat=planar ? 'y420' : 0,
+                               .denoise=BMediaDenoiseVideoToolbox, .strength=75, .clarityQ10=192, .peak=15, .flip=YES};
     BMediaCamera *stream = [[BMediaCamera alloc] initWithOptions:cfg];
     if (!stream) {
         puts("SKIP VideoToolbox temporal configuration unavailable");
@@ -240,7 +331,13 @@ static void testTemporal(void) {
     }
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     for (int i = 0; i < 6; ++i) {
-        CVPixelBufferRef f = makeFrame(1280, 720, i);
+        CVPixelBufferRef f = NULL;
+        if (planar) {
+            assert(!CVPixelBufferCreate(NULL, 1280, 720, 'y420', NULL, &f));
+            fillCameraInput(f, 8, i);
+            CVBufferSetAttachment(f, kCVImageBufferColorPrimariesKey,
+                                  kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+        } else f = makeFrame(1280, 720, i);
         BOOL accepted = [stream submit:f time:CMTimeMake(i % 4,60) cut:i == 2 completion:^(CVPixelBufferRef out, CMTime pts) {
             assert(out && CVPixelBufferGetWidth(out) == 1280 && CVPixelBufferGetHeight(out) == 720);
             assert(CVPixelBufferGetIOSurface(out) && CVBufferHasAttachment(out, kCVImageBufferColorPrimariesKey));
@@ -251,7 +348,7 @@ static void testTemporal(void) {
         CVPixelBufferRelease(f);
         waitFor(done);
     }
-    puts("PASS temporal + detail, discontinuity and timestamp reset");
+    printf("PASS %s temporal + detail, discontinuity and timestamp reset\n", planar ? "y420" : "420v");
 }
 
 int main(void) {
@@ -285,7 +382,20 @@ int main(void) {
         testLayout(kCVPixelFormatType_422YpCbCr16BiPlanarVideoRange, 16, NO);
         testLayout(kCVPixelFormatType_444YpCbCr16BiPlanarVideoRange, 16, NO);
         puts("PASS direct 420/422/444 at 8/10/16 bits, both ranges, flip, peaking, Y/UV history and resets");
-        testTemporal();
+        testCameraInput('y420', '420v', 8);
+        testCameraInput('f420', '420f', 8);
+        testCameraInput('2vuy', '422v', 8);
+        testCameraInput('yuvs', '422v', 8);
+        testCameraInput('yuvf', '422f', 8);
+        testCameraInput('v216', 'sv22', 16);
+        testCameraInput('v210', 'x422', 10);
+        testCameraInput('v308', '444v', 8);
+        testCameraInput('v410', 'x444', 10);
+        testCameraInput('L008', '420f', 8);
+        testCameraInput('L010', 'xf20', 10);
+        puts("PASS planar, packed and monochrome input, range, word packing, attachments and output codes");
+        testTemporal(NO);
+        testTemporal(YES);
     }
     return 0;
 }

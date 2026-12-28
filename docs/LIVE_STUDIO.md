@@ -53,7 +53,7 @@ pixel format and dimensions. A native request can return `Unsupported`.
 | Track and reframe | `autoframe=size=90x160` | `saliency=size=90x160` |
 | Enlarge and reorient | `edgescale=1280:720`, `orient=transpose` | `mtledgescale=percent=200`, `vtupscale=percent=150`, `vtrotate=90` |
 | Scopes and program routing | `colorscope`, `autoswitch` | `cihistogram`. Pipe into `-live` for switching |
-| Camera buffers | `TemporalState`, `apply_clarity`, `run_capture` | `BMediaCamera` for direct bi-planar capture |
+| Camera buffers | `TemporalState`, `apply_clarity`, `run_capture` | `BMediaCamera` for bi-planar, planar, packed and monochrome capture |
 | Shake correction | `stabilize=zoom=1.25:smoothing=0.92:search=12` | `visionstab` with the same parameters |
 | Speech isolation | `speechgate` spectral suppression | `-af voiceisolation=mix=100:hq=true` |
 | Speech EQ and dynamics | `broadcast=presence=3:deess=6` | `-af broadcast` with a BNNS activation on supported Macs |
@@ -243,15 +243,32 @@ The worker filters integer YUV planes without a BGRA intermediary where the
 filter supports that layout. Chroma sample pairs stay together when mirrored.
 
 For Mac callbacks compile [Camera.h](../apps/blood-media/native/Camera.h)
-with `studio.m` and the host framework list. Supply IOSurface-backed
-bi-planar YUV with monotonically increasing timestamps. The direct Metal
-temporal, detail, peaking and flip paths accept these formats.
+with `studio.m` and the host framework list. Supply a Core Video buffer and
+a presentation timestamp. The direct path takes these IOSurface-backed
+bi-planar inputs and returns the same pixel format after filtering.
 
 | Chroma | 8-bit video / full | 10-bit video / full | 16-bit video |
 |---|---|---|---|
 | 4:2:0 | `420v` / `420f` | `x420` / `xf20` | — |
 | 4:2:2 | `422v` / `422f` | `x422` / `xf22` | `sv22` |
 | 4:4:4 | `444v` / `444f` | `x444` / `xf44` | `sv44` |
+
+Eleven other inputs use one reusable bi-planar surface per stream. The
+serial worker repacks the active rows before filtering, preserving range,
+precision and chroma sampling. Grayscale inputs receive neutral chroma.
+Read `outputPixelFormat` after setup to configure the downstream consumer.
+
+| Input | Bi-planar result |
+|---|---|
+| Three-plane 4:2:0 `y420` / `f420` | `420v` / `420f` |
+| Packed 4:2:2 `2vuy`, `yuvs` / `yuvf` | `422v` for either video-range order, `422f` for full range |
+| Packed 4:2:2 `v210` / `v216` | `x422` / `sv22` |
+| Packed 4:4:4 `v308` / `v410` | `444v` / `x444` |
+| Monochrome `L008` / `L010` | `420f` / `xf20` |
+
+See [Apple TN2162](https://developer.apple.com/library/archive/technotes/tn2162/_index.html)
+for the packed video sample order. Capture tests check both ranges, row
+padding, 10-bit word boundaries and U/V order after mirroring.
 
 Set `denoise` to `BMediaDenoiseMetal` or `BMediaDenoiseVideoToolbox` and
 `strength` to a percentage. Zero disables mixing. Metal accepts all layouts

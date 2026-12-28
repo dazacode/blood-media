@@ -26,6 +26,6 @@ $(OUT)/studio-tests: StudioTest.swift
 
 $(OUT)/camera-tests: CameraTest.m
 $(OUT)/camera-bench: CameraBench.m
-$(OUT)/camera-tests $(OUT)/camera-bench: $(NATIVE)/studio.m $(NATIVE)/Camera.h $(NATIVE)/Luma.h $(NATIVE)/ScaleAndHDR.h $(NATIVE)/Defocus.h
+$(OUT)/camera-tests $(OUT)/camera-bench: $(NATIVE)/studio.m $(NATIVE)/Camera.h $(NATIVE)/Luma.h $(NATIVE)/CameraInput.h $(NATIVE)/ScaleAndHDR.h $(NATIVE)/Defocus.h
 	mkdir -p "$(OUT)"
 	xcrun clang $(FLAGS) -O2 $(filter %.m,$^) $(addprefix -framework ,$(FRAMEWORKS)) -o "$@"

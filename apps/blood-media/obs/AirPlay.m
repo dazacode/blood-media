@@ -1,11 +1,10 @@
 // Optional macOS host for an OBS raw program output. The user pairs the
 // receiver with macOS and explicitly selects its extended screen. There is
 // no private AirPlay protocol, default-display fallback or network listener.
-#import <AppKit/AppKit.h>
 #import <CoreAudio/CoreAudio.h>
 #import <obs-module.h>
 #import <obs-frontend-api.h>
-#import "Samples.h"
+#import "Output.h"
 
 OBS_DECLARE_MODULE()
 MODULE_EXPORT const char *obs_module_description(void) {
@@ -45,29 +44,31 @@ static NSString *airPlayAudio(void) {
     return CFBridgingRelease(uid);
 }
 
-@interface BMOutput : NSObject {
-@public
-    obs_output_t *output;
-    BMSamples samples;
-    AVSampleBufferDisplayLayer *layer;
-    AVSampleBufferRenderSynchronizer *clock;
-    AVSampleBufferAudioRenderer *audio;
-    NSWindow *window;
-    uint64_t lastVideo, lastAudio;
-    int dropped;
-    bool active, primed;
-}
-- (BOOL)start;
-- (void)close;
-- (void)routeChanged:(NSNotification *)note;
-- (void)sendVideo:(struct video_data *)data;
-- (void)sendAudio:(struct audio_data *)data;
-@end
-
 @implementation BMOutput
 - (BOOL)reject:(const char *)reason {
     obs_output_set_last_error(output, reason);
     return NO;
+}
+
+- (BOOL)prepareMix:(const struct video_output_info *)info {
+    bool pq = info->colorspace == VIDEO_CS_2100_PQ;
+    if (!BMPrepare(&samples, info->width, info->height, info->fps_num, info->fps_den, pq))
+        return [self reject:"Use even dimensions up to 4096 by 2160 and at most 60 frames per second."];
+    struct video_scale_info conversion = {
+        .width = samples.width, .height = samples.height,
+        .format = pq ? VIDEO_FORMAT_P010 : VIDEO_FORMAT_NV12, .range = VIDEO_RANGE_PARTIAL,
+        .colorspace = pq ? VIDEO_CS_2100_PQ : VIDEO_CS_709
+    };
+    obs_output_set_video_conversion(output, &conversion);
+    struct audio_convert_info mix = {
+        .samples_per_sec = 48000, .format = AUDIO_FORMAT_FLOAT, .speakers = SPEAKERS_STEREO
+    };
+    obs_output_set_audio_conversion(output, &mix);
+    clock = [AVSampleBufferRenderSynchronizer new];
+    layer = [AVSampleBufferDisplayLayer layer];
+    layer.videoGravity = AVLayerVideoGravityResizeAspect;
+    [clock addRenderer:layer.sampleBufferRenderer];
+    return YES;
 }
 
 - (BOOL)start {
@@ -90,22 +91,7 @@ static NSString *airPlayAudio(void) {
     if (info->colorspace == VIDEO_CS_2100_HLG) return [self reject:"Configure OBS for Rec. 709 or Rec. 2100 PQ."];
     if (pq && target.maximumPotentialExtendedDynamicRangeColorComponentValue <= 1)
         return [self reject:"An HDR-capable extended display is required for PQ."];
-    if (!BMPrepare(&samples, info->width, info->height, info->fps_num, info->fps_den, pq))
-        return [self reject:"Use even dimensions up to 4096 by 2160 and at most 60 frames per second."];
-    struct video_scale_info conversion = {
-        .width = samples.width, .height = samples.height,
-        .format = pq ? VIDEO_FORMAT_P010 : VIDEO_FORMAT_NV12, .range = VIDEO_RANGE_PARTIAL,
-        .colorspace = pq ? VIDEO_CS_2100_PQ : VIDEO_CS_709
-    };
-    obs_output_set_video_conversion(output, &conversion);
-    struct audio_convert_info mix = {
-        .samples_per_sec = 48000, .format = AUDIO_FORMAT_FLOAT, .speakers = SPEAKERS_STEREO
-    };
-    obs_output_set_audio_conversion(output, &mix);
-    clock = [AVSampleBufferRenderSynchronizer new];
-    layer = [AVSampleBufferDisplayLayer layer];
-    layer.videoGravity = AVLayerVideoGravityResizeAspect;
-    [clock addRenderer:layer.sampleBufferRenderer];
+    if (![self prepareMix:info]) return NO;
     if (sound) {
         audio = [AVSampleBufferAudioRenderer new];
         audio.audioOutputDeviceUniqueID = uid;
@@ -178,7 +164,10 @@ static NSString *airPlayAudio(void) {
     @synchronized(self) {
         if (!active) return;
         AVSampleBufferVideoRenderer *renderer = layer.sampleBufferRenderer;
-        if (!renderer.readyForMoreMediaData || (lastVideo && data->timestamp <= lastVideo)) { ++dropped; return; }
+        if ((lastVideo && data->timestamp <= lastVideo) || !BMReady(renderer, clock, data->timestamp)) {
+            ++dropped;
+            return;
+        }
         [self enqueue:BMVideo(&samples, data->data[0], data->linesize[0], data->data[1], data->linesize[1],
                               data->timestamp) on:renderer];
         lastVideo = data->timestamp;

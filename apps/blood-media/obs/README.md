@@ -14,23 +14,32 @@ matching the host ABI. The include path must contain `obs-module.h`,
 ```sh
 make -C apps/blood-media/obs test
 make -C apps/blood-media/obs render-test
-make -C apps/blood-media/obs OBS_CPPFLAGS="-I$OBS_SDK/include/obs -I$OBS_SDK/include" host-test
+make -C apps/blood-media/obs OBS_CPPFLAGS="-I$OBS_SDK/include/obs -I$OBS_SDK/include" host-test program-test
 ```
 
 The first target tests audio and video packing offline using Apple frameworks.
 The optional `render-test` feeds an offscreen AVFoundation layer at 60 Hz for
 ten seconds per signal. It tries 600 NV12 SDR and 600 P010 PQ frames at
-3840 × 2160. It checks renderer state and media clock progress, counts
-queue and pool stalls and requires at least 99% acceptance on an idle Mac.
-These numbers cover local enqueueing. They cannot measure scanout or
-wireless playback.
+3840 × 2160. The first PQ callback arrives 49 ms late, followed by two
+more frames in quick succession. The test checks renderer state, clock
+progress and queue stalls. It requires at least 99% acceptance on an idle
+Mac. A separate clock test starts with audio at a stream-relative time of zero.
 
 The `host-test` target builds and ad hoc signs a development bundle in
 `build/obs/blood-media-airplay.plugin`, starts a headless instance of the
 installed OBS frameworks, registers the module and checks that an unselected
 output cannot start. Pass `OBS_FRAMEWORKS=/path/to/OBS.app/Contents/Frameworks`
-to use another copy. `make all` builds just the bundle. No target installs
-the plug-in, changes a profile or starts a network stream.
+to use another copy. `make all` builds just the bundle.
+
+The optional `program-test` runs a generated 3840 × 2160, 60 Hz program
+through libobs and the same video callback as the output. Run on an idle
+Mac capable of 4K60. The three runs cover NV12 SDR, P010 PQ and conversion
+from planar I010 PQ. Each delays the first callback by 49 ms, checks the
+changing luma range and stereo PCM timing and counts drops at startup
+and after tick 30. The renderer stays offscreen and the audio samples
+are checked in memory. No target opens a capture device, installs the
+plug-in, changes a profile or starts a network stream. Neither timed test
+measures display scanout or wireless playback.
 
 ## Use
 
@@ -56,10 +65,13 @@ preserves PQ samples without inventing mastering or content-light metadata.
 OBS owns the raw planes until the callback returns, so the adapter copies
 them to a bounded Core Video pool. Stereo PCM uses 48 kHz float. Audio and
 video use OBS timestamps and a common AVFoundation render synchronizer.
-The first accepted sample sets a 1/30 second lead for both tracks. At
-60 Hz this schedules two video frames ahead. A longer lead can fill the
-renderer queue before it begins releasing samples. If the video renderer
-or eight-surface pool is full, the output counts a drop and returns to OBS.
+The first accepted sample sets a 1/30 second lead for both tracks, equal
+to two 60 Hz ticks. The adapter uses a recent OBS host timestamp to keep
+a late first callback from delaying the entire program. A stream-relative
+timestamp gets a fresh host anchor. When the renderer stops requesting
+frames, the adapter only admits video due within the next 1/30 second.
+Each frame still needs a lease from the eight-surface pool. A failed lease
+counts as a dropped frame and returns immediately to OBS.
 
 This path uses the macOS extended-display route. It relies on macOS to
 negotiate the wireless connection. The receiver determines delivered

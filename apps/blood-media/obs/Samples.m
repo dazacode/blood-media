@@ -1,11 +1,33 @@
 #import "Samples.h"
 
+// Schedule both tracks on a common OBS timeline. Two 60 Hz ticks leave
+// room for jitter without filling the renderer before playback begins.
+static const CMTime lead = {1, 30, kCMTimeFlags_Valid, 0};
+
 void BMPrime(AVSampleBufferRenderSynchronizer *clock, CMSampleBufferRef first) {
-    // At 60 Hz a 100 ms preroll needs six queued frames before playback
-    // even starts. A renderer can stop requesting samples sooner than that.
-    // Lead by two 60 Hz video ticks on the shared audio/video timeline.
-    CMTime host = CMTimeAdd(CMClockGetTime(CMClockGetHostTimeClock()), CMTimeMake(1, 30));
-    [clock setRate:1 time:CMSampleBufferGetPresentationTimeStamp(first) atHostTime:host];
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(first);
+    CMTime now = CMClockGetTime(CMClockGetHostTimeClock());
+    CMTime age = CMTimeSubtract(now, pts);
+    // OBS host-clock timestamps include render and conversion time. A cold
+    // first callback can be several frames late and followed by a burst.
+    // Charging that latency to every tick would cause persistent drops.
+    // A stream-relative or unrelated epoch needs a fresh host anchor.
+    bool recent = CMTimeCompare(age, kCMTimeZero) >= 0 && CMTimeCompare(age, CMTimeMake(1, 1)) < 0;
+    CMTime host = CMTimeAdd(recent ? pts : now, lead);
+    clock.delaysRateChangeUntilHasSufficientMediaData = NO;
+    [clock setRate:1 time:pts atHostTime:host];
+}
+
+bool BMReady(AVSampleBufferVideoRenderer *renderer, AVSampleBufferRenderSynchronizer *clock, uint64_t ns) {
+    if (renderer.status == AVQueuedSampleBufferRenderingStatusFailed || ns > INT64_MAX) return false;
+    if (renderer.readyForMoreMediaData) return true;
+    // AVQueuedSampleBufferRendering's refill hint is advisory for live
+    // sources. Let a burst catch up inside the presentation window. BMVideo
+    // still requires a lease from the eight-surface pool on every tick.
+    if (!clock.rate) return false;
+    CMTime remaining = CMTimeSubtract(CMTimeMake(ns, NSEC_PER_SEC), clock.currentTime);
+    return CMTIME_IS_NUMERIC(remaining) && CMTimeCompare(remaining, kCMTimeZero) >= 0 &&
+           CMTimeCompare(remaining, lead) <= 0;
 }
 
 void BMRelease(BMSamples *s) {

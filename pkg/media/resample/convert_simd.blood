@@ -36,8 +36,8 @@ priv fn downmix_51_to_stereo_f64x4_simd(
     let i: u64 = 0
     while i + 4 <= frames {
         let cv = cg * std.simd.f64x4.load_slice(fc, i)
-        let lv = std.simd.f64x4.load_slice(fl, i) + cv + sg * std.simd.f64x4.load_slice(ls, i) * nv
-        let rv = std.simd.f64x4.load_slice(fr, i) + cv + sg * std.simd.f64x4.load_slice(rs, i) * nv
+        let lv = (std.simd.f64x4.load_slice(fl, i) + cv + sg * std.simd.f64x4.load_slice(ls, i)) * nv
+        let rv = (std.simd.f64x4.load_slice(fr, i) + cv + sg * std.simd.f64x4.load_slice(rs, i)) * nv
         std.simd.f64x4.store_slice(lv, mut out_l, i)
         std.simd.f64x4.store_slice(rv, mut out_r, i)
         i += 4

@@ -320,16 +320,20 @@ test "SIMD downmix and fused F32p conversion match scalar reference" {
         planar51.push(move ch)
     }
 
-    // 5.1 -> Stereo f64x4 SIMD vs scalar reference.
-    let ref51 = downmix_to_stereo_scalar(
-        planar51, 2, 3, 4, 5, -1, -1,
-        inv_s2, 0.0, inv_s2, 0.0, 1.0, false, frames,
-    )
-    let simd51 = remix_channels(planar51, .Surround51Side, .Stereo, RemixOptions {}, lim)?
-    assert simd51.len() == 2 && simd51[0].len() == frames && simd51[1].len() == frames
-    for i in 0u64..frames {
-        assert simd51[0][i] == ref51[0][i]
-        assert simd51[1][i] == ref51[1][i]
+    // Normalization must scale the complete sum in both vector blocks and the tail.
+    for mode in 0..2u64 {
+        let normalize = mode == 1
+        let norm = if normalize { 1.0 / (1.0 + inv_s2 + inv_s2) } else { 1.0 }
+        let ref51 = downmix_to_stereo_scalar(
+            planar51, 2, 3, 4, 5, -1, -1,
+            inv_s2, 0.0, inv_s2, 0.0, norm, false, frames,
+        )
+        let simd51 = remix_channels(planar51, .Surround51Side, .Stereo, RemixOptions { normalize: normalize }, lim)?
+        assert simd51.len() == 2 && simd51[0].len() == frames && simd51[1].len() == frames
+        for i in 0u64..frames {
+            assert simd51[0][i] == ref51[0][i]
+            assert simd51[1][i] == ref51[1][i]
+        }
     }
 
     // An FMA changes the last bit of the sum here, crossing an S16 rounding
@@ -352,6 +356,13 @@ test "SIMD downmix and fused F32p conversion match scalar reference" {
         let bits = from_planar(pcm, .S16, .Little, lim)?
         for j in 0..10u64 {
             assert std.bytes.load_u16_le(bits[0], j * 2).to_u32() == expected
+        }
+        let norm = if idx < 2 { 1.0 / (1.0 + inv_s2 + inv_s2) } else { 1.0 / (1.0 + inv_s2 + inv_s2 + inv_s2) }
+        let normalized = remix_channels(mixes[idx], layouts[idx], .Stereo, RemixOptions { normalize: true }, lim)?
+        for ch in 0..2u64 {
+            for frame in 0..5u64 {
+                assert normalized[ch][frame] == pcm[ch][frame] * norm
+            }
         }
     }
 

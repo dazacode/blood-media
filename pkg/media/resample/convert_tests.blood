@@ -398,3 +398,30 @@ test "SIMD downmix and fused F32p conversion match scalar reference" {
         }
     }
 }
+
+test "SIMD S16 quantization matches scalar rounding at negative half steps and tails" {
+    let cases: [f64; 16] = [
+        -0.5, 0.5, -1.5, 1.5, -32_767.5, 32_766.5, -32_768.0, 32_768.0,
+        -0.4999999701976776, 0.4999999701976776, -0.50001, 0.50001, -128.5, 128.5, -0.1, 0.1,
+    ]
+    let n = 33u64
+    let left = Vec.with_capacity<f64>(n)
+    let right = Vec.with_capacity<f64>(n)
+    let zero = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        left.push(cases[i % 16] / 32_768.0)
+        right.push(-cases[i % 16] / 32_768.0)
+        zero.push(0.0)
+    }
+    let planes = from_planar([left.clone(), right.clone(), move zero], .F32p, .Little, media.core.Limits.default())?
+    let stereo = Vec.with_capacity<u8>(n * 4)
+    let downmix = Vec.with_capacity<u8>(n * 4)
+    for i in 0..(n * 4) { stereo.push(0); downmix.push(0) }
+    fused_f32p_stereo_to_s16le_stereo_simd(planes[0], planes[1], mut stereo, n)
+    fused_f32p_51_to_s16le_stereo_simd(planes[0], planes[1], planes[2], planes[2], planes[2], mut downmix, n)
+    for i in 0..n {
+        let want = round_clamp_s16_bits(left[i]) | (round_clamp_s16_bits(right[i]) << 16)
+        assert std.bytes.load_u32_le(stereo, i * 4) == want
+        assert std.bytes.load_u32_le(downmix, i * 4) == want
+    }
+}

@@ -236,6 +236,19 @@ priv fn fused_f32p_51_to_f32le_stereo_simd(
     }
 }
 
+/// Match round_clamp_s16_bits on finite lanes, including negative ties.
+/// Compare the fractional part separately so adding a bias cannot round an
+/// input just below a half step up to the next integer in F32.
+priv fn quantize_s16x8(v: simd<f32, 8>) -> [i32; 8] {
+    let s = std.simd.f32x8.clamp(v * std.simd.f32x8.splat(32_768.0f32), -32_768.0f32, 32_767.0f32)
+    let whole = std.simd.f32x8.to_i32(s)
+    let frac = s - std.simd.i32x8.to_f32(whole)
+    let half = std.simd.f32x8.splat(0.5f32)
+    let adjust = std.simd.i32x8.select(frac >= half, std.simd.i32x8.splat(1i32),
+        std.simd.i32x8.select(frac <= std.simd.f32x8.splat(-0.5f32), std.simd.i32x8.splat(-1i32), std.simd.i32x8.splat(0i32)))
+    std.simd.i32x8.to_array(std.simd.i32x8.wrapping_add(whole, adjust))
+}
+
 /// Fused `.F32p` 5.0/5.1 -> interleaved `.S16` stereo LE BS.775 downmix via AVX2+FMA `f32x8`
 /// and `i16x8.store` (zero intermediate `Vec<f64>` allocations).
 // Proof: entry guard confirms every input plane has `>= frames * 4` bytes and `dst.len() >= frames * 4`.
@@ -256,9 +269,6 @@ priv fn fused_f32p_51_to_s16le_stereo_simd(
         return
     }
     let g = std.simd.f32x8.splat(RS_INV_SQRT2_F32)
-    let scale_v = std.simd.f32x8.splat(32_768.0f32)
-    let bias_v = std.simd.f32x8.splat(32_768.5f32)
-    let sub_v = std.simd.i32x8.splat(32_768i32)
     let i: u64 = 0
     while i + 8 <= frames {
         let off = i << 2
@@ -268,10 +278,8 @@ priv fn fused_f32p_51_to_s16le_stereo_simd(
         // Fast finite check: `(v - v) == 0.0` for all finite floats, `NaN` for NaN/Inf.
         let finite_chk = std.simd.f32x8.reduce_add((lv - lv) + (rv - rv))
         if finite_chk == 0.0f32 {
-            let sl = std.simd.f32x8.clamp(lv * scale_v, -32_768.0f32, 32_767.0f32) + bias_v
-            let sr = std.simd.f32x8.clamp(rv * scale_v, -32_768.0f32, 32_767.0f32) + bias_v
-            let ql = std.simd.i32x8.to_array(std.simd.i32x8.clamp(std.simd.i32x8.wrapping_sub(std.simd.f32x8.to_i32(sl), sub_v), -32_768i32, 32_767i32))
-            let qr = std.simd.i32x8.to_array(std.simd.i32x8.clamp(std.simd.i32x8.wrapping_sub(std.simd.f32x8.to_i32(sr), sub_v), -32_768i32, 32_767i32))
+            let ql = quantize_s16x8(lv)
+            let qr = quantize_s16x8(rv)
             let p0 = std.simd.i16x8.from_array([
                 ql[0].to_i16(), qr[0].to_i16(), ql[1].to_i16(), qr[1].to_i16(),
                 ql[2].to_i16(), qr[2].to_i16(), ql[3].to_i16(), qr[3].to_i16(),
@@ -342,9 +350,6 @@ priv fn fused_f32p_stereo_to_s16le_stereo_simd(fl: [u8], fr: [u8], mut dst: [u8]
     if frames == 0 || frames > (fl.len() >> 2) || frames > (fr.len() >> 2) || frames > (dst.len() >> 2) {
         return
     }
-    let scale_v = std.simd.f32x8.splat(32_768.0f32)
-    let bias_v = std.simd.f32x8.splat(32_768.5f32)
-    let sub_v = std.simd.i32x8.splat(32_768i32)
     let i: u64 = 0
     while i + 8 <= frames {
         let off = i << 2
@@ -352,10 +357,8 @@ priv fn fused_f32p_stereo_to_s16le_stereo_simd(fl: [u8], fr: [u8], mut dst: [u8]
         let rv = std.simd.f32x8.load(fr, off)
         let finite_chk = std.simd.f32x8.reduce_add((lv - lv) + (rv - rv))
         if finite_chk == 0.0f32 {
-            let sl = std.simd.f32x8.clamp(lv * scale_v, -32_768.0f32, 32_767.0f32) + bias_v
-            let sr = std.simd.f32x8.clamp(rv * scale_v, -32_768.0f32, 32_767.0f32) + bias_v
-            let ql = std.simd.i32x8.to_array(std.simd.i32x8.clamp(std.simd.i32x8.wrapping_sub(std.simd.f32x8.to_i32(sl), sub_v), -32_768i32, 32_767i32))
-            let qr = std.simd.i32x8.to_array(std.simd.i32x8.clamp(std.simd.i32x8.wrapping_sub(std.simd.f32x8.to_i32(sr), sub_v), -32_768i32, 32_767i32))
+            let ql = quantize_s16x8(lv)
+            let qr = quantize_s16x8(rv)
             let p0 = std.simd.i16x8.from_array([
                 ql[0].to_i16(), qr[0].to_i16(), ql[1].to_i16(), qr[1].to_i16(),
                 ql[2].to_i16(), qr[2].to_i16(), ql[3].to_i16(), qr[3].to_i16(),

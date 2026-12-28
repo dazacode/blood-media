@@ -238,7 +238,9 @@ func testApple() throws {
     try check(negative[0][0..<area] != source[0][0..<area], "LUT left luma unchanged")
     print("PASS Metal clarity, FIR, seeded AV1 grain, 8 transforms and 705-knot Core Image chain")
 
-    for name in ["cihistogram", "colorscope"] {
+    let roi = "=x=3:y=7:w=73:h=51"
+    for name in ["cihistogram", "colorscope", "cihistogram" + roi, "colorscope" + roi] {
+        let pixels = name.contains(roi) ? 73 * 51 : area
         let text = try effect(name, name + ".y4m")
         let rows = text.split(separator:"\n").filter { $0.first == "{" }
         try check(rows.count == 6, "\(name) missing report")
@@ -247,7 +249,7 @@ func testApple() throws {
             let bins = obj["rgb128"] as! [Int]
             try check(obj["tick"] as? Int == i && bins.count == 384, "\(name) invalid tick or shape")
             for offset in [0,128,256] {
-                try check(bins[offset..<(offset+128)].reduce(0,+) == area, "\(name) count")
+                try check(bins[offset..<(offset+128)].reduce(0,+) == pixels, "\(name) count")
             }
         }
         let scoped = try planes(name + ".y4m")

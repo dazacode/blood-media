@@ -26,7 +26,9 @@ pub fn parse_scope_args(args: [Arg]) -> ScopeRegion fails { media.core.Error } {
     roi
 }
 
-priv fn live_bounds(
+/// Expand zero extents to the frame edge. Validate before passing an ROI
+/// to a host processor so portable and native scopes use identical bounds.
+pub fn ScopeRegion.resolve(
     roi: ScopeRegion, frame: media.core.VideoFrame,
 ) -> ScopeRegion fails { media.core.Error } {
     if roi.x >= frame.width || roi.y >= frame.height { fail .InvalidArgument }
@@ -52,7 +54,7 @@ pub fn measure_scope(
     frame: media.core.VideoFrame, area: ScopeRegion, limits: media.core.Limits,
 ) -> ColorScope fails { media.core.Error } {
     let _ = fv2_validate_any_frame(frame, limits)?
-    let roi = live_bounds(area, frame)?
+    let roi = area.resolve(frame)?
     let pixels = roi.width.to_u64() * roi.height.to_u64()
     if pixels > std.u32.MAX.to_u64() { fail .LimitExceeded }
     media.core.check_byte_limit(1536, limits.max_output_bytes)?
@@ -187,7 +189,7 @@ pub fn SceneDirector.observe(
     mut state: SceneDirector, frame: media.core.VideoFrame, limits: media.core.Limits,
 ) -> SceneReport fails { media.core.Error } {
     let lay = live_validate(frame, limits)?
-    let roi = live_bounds(state.options.roi, frame)?
+    let roi = state.options.roi.resolve(frame)?
     let cur = live_preview(frame, lay, limits)?
     let count = cur.data.len()
     let total = 0u64

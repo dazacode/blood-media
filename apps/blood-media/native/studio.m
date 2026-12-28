@@ -87,6 +87,7 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
     uint64_t token;
     uint32_t kind, width, height, amount;
     int64_t tick;
+    OSType cameraFormat;
     CVPixelBufferRef input, output, lastInput;
     VNRequest *request;
     CIContext *context;
@@ -96,6 +97,7 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
     id<MTLTexture> scopeImage;
     id<MTLBuffer> histogram;
     MPSImageHistogram *scope;
+    uint64_t scopePixels;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 130000
     VTPixelRotationSessionRef rotation API_AVAILABLE(macos(13.0));
 #endif
@@ -138,7 +140,16 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
         // Some machines accept only compressed surfaces. Always select a
         // lossless format and use a transfer session, never lock those planes.
         NSArray *formats = VTTemporalNoiseFilterConfiguration.supportedSourcePixelFormats;
-        OSType fmt = [formats containsObject:@(nv12)] ? nv12 : kCVPixelFormatType_Lossless_420YpCbCr8BiPlanarVideoRange;
+        OSType raw = cameraFormat ?: nv12;
+        OSType fmt = raw;
+        if (![formats containsObject:@(fmt)]) {
+            if (raw == nv12) fmt = kCVPixelFormatType_Lossless_420YpCbCr8BiPlanarVideoRange;
+            if (raw == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+                fmt = kCVPixelFormatType_Lossless_420YpCbCr8BiPlanarFullRange;
+            if (raw == p010) fmt = kCVPixelFormatType_Lossless_420YpCbCr10PackedBiPlanarVideoRange;
+            if (raw == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
+                fmt = kCVPixelFormatType_Lossless_420YpCbCr10PackedBiPlanarFullRange;
+        }
         if (![formats containsObject:@(fmt)]) return NO;
         VTTemporalNoiseFilterConfiguration *cfg = [[VTTemporalNoiseFilterConfiguration alloc]
             initWithFrameWidth:width frameHeight:height sourcePixelFormat:fmt];
@@ -146,7 +157,7 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
         source = image(width, height, fmt, cfg.sourcePixelBufferAttributes);
         reference = image(width, height, fmt, cfg.sourcePixelBufferAttributes);
         destination = image(width, height, fmt, cfg.destinationPixelBufferAttributes);
-        output = image(width, height, nv12, nil);
+        output = image(width, height, raw, nil);
         return source && reference && destination && output && [processor startSessionWithConfiguration:cfg error:nil];
     }
     if (!VTLowLatencySuperResolutionScalerConfiguration.isSupported || amount <= 100 || amount > 400) return NO;
@@ -287,6 +298,7 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
         case Histogram: {
             id<MTLDevice> device = MTLCreateSystemDefaultDevice();
             if (!device || !MPSSupportsMTLDevice(device)) return NO;
+            scopePixels = (uint64_t)width * height;
             MPSImageHistogramInfo settings = {
                 .numberOfHistogramEntries = 128, .histogramForAlpha = NO,
                 .minPixelValue = {0, 0, 0, 0}, .maxPixelValue = {1, 1, 1, 1}
@@ -448,7 +460,7 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
         for (size_t c = 0; c < 3; ++c) {
             uint64_t sum = 0;
             for (size_t k = 0; k < 128; ++k) sum += bins[c * 128 + k];
-            if (sum != (uint64_t)width * height) return NO;
+            if (sum != scopePixels) return NO;
         }
         memcpy(bytes, bins, count);
         return YES;
@@ -505,6 +517,7 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
     CVPixelBufferPoolRef _pool;
     NSDictionary *_limit;
     uint32_t _width, _height;
+    OSType _format;
     CMTime _last;
     BOOL _interrupted;
 }
@@ -514,6 +527,9 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
     if (!self || !o.width || !o.height || ((o.width | o.height) & 1) ||
         o.width > 8192 || o.height > 8192 || o.strength > 100 ||
         o.clarityQ10 < -1024 || o.clarityQ10 > 4096) return nil;
+    _format = o.pixelFormat ?: nv12;
+    if (_format != nv12 && _format != p010 && _format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange &&
+        _format != kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) return nil;
     _width = o.width;
     _height = o.height;
     if (o.clarityQ10 || o.peak || o.flip) {
@@ -526,6 +542,7 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
         if (@available(macOS 26.0, *)) {
             _temporal = [BMediaEffect new];
             _temporal->kind = Temporal;
+            _temporal->cameraFormat = _format;
             _temporal->width = _width;
             _temporal->height = _height;
             _temporal->amount = o.strength;
@@ -541,7 +558,7 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
     _limit = @{(id)kCVPixelBufferPoolAllocationThresholdKey:@6};
     NSDictionary *attr = @{
         (id)kCVPixelBufferWidthKey:@(_width), (id)kCVPixelBufferHeightKey:@(_height),
-        (id)kCVPixelBufferPixelFormatTypeKey:@(nv12),
+        (id)kCVPixelBufferPixelFormatTypeKey:@(_format),
         (id)kCVPixelBufferMetalCompatibilityKey:@YES, (id)kCVPixelBufferIOSurfacePropertiesKey:@{}
     };
     if (!_queue || !_capacity ||
@@ -576,7 +593,7 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
 
 - (BOOL)submit:(CVPixelBufferRef)image time:(CMTime)pts cut:(BOOL)cut completion:(BMediaCameraCompletion)completion {
     if (!image || !completion || !CMTIME_IS_NUMERIC(pts) ||
-        CVPixelBufferGetPixelFormatType(image) != nv12 || !CVPixelBufferGetIOSurface(image) ||
+        CVPixelBufferGetPixelFormatType(image) != _format || !CVPixelBufferGetIOSurface(image) ||
         CVPixelBufferGetWidth(image) != _width || CVPixelBufferGetHeight(image) != _height ||
         CVPixelBufferGetPlaneCount(image) != 2 ||
         dispatch_semaphore_wait(_capacity, DISPATCH_TIME_NOW)) return NO;
@@ -735,6 +752,19 @@ uint32_t bmedia_studio_grain(uint64_t id, const int16_t *table, size_t count, ui
             count != 82 * 73 + ((s->width + 31) / 32) * ((s->height + 31) / 32)) return 0;
         @synchronized(s) {
             return [s->detail setGrain:table count:count strength:s->amount limited:limited != 0];
+        }
+    }
+}
+
+uint32_t bmedia_studio_region(uint64_t id, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    @autoreleasepool {
+        BMediaEffect *s = lookupEffect(id);
+        if (!s || s->kind != Histogram || x >= s->width || y >= s->height ||
+            !w || !h || w > s->width - x || h > s->height - y) return 0;
+        @synchronized(s) {
+            s->scope.clipRectSource = MTLRegionMake2D(x, y, w, h);
+            s->scopePixels = (uint64_t)w * h;
+            return 1;
         }
     }
 }

@@ -10,6 +10,7 @@ priv extern service Studio {
     fn submit(id: u64, y: [u8], u: [u8], v: [u8], strides: [u64]) -> u32 = "bmedia_studio_submit"
     fn copy(id: u64, mut y: [u8], mut u: [u8], mut v: [u8]) -> u32 = "bmedia_studio_copy"
     fn close(id: u64) = "bmedia_studio_close"
+    fn scope_rect(id: u64, x: u32, y: u32, w: u32, h: u32) -> u32 = "bmedia_studio_region"
     fn grain(id: u64, table: [i16], limited: u32) -> u32 = "bmedia_studio_grain"
     fn taps(id: u64, values: [i16]) -> u32 = "bmedia_studio_taps"
     fn curve(id: u64, table: [f64]) -> u32 = "bmedia_studio_curve"
@@ -101,6 +102,7 @@ priv struct StudioNode {
     priv taps: Vec<i16> = []
     priv grain: media.filter.FilmGrainOptions = media.filter.FilmGrainOptions {}
     priv tick: u32 = 0
+    priv roi: media.filter.ScopeRegion = media.filter.ScopeRegion {}
     priv cube_path: str = ""
     priv cube_data: Vec<u8> = []
     priv reload: bool = false
@@ -243,7 +245,7 @@ priv fn studio_nodes(spec: str, limits: media.core.Limits) -> Vec<StudioNode> fa
             }
             "cihistogram" => {
                 node.kind = .Histogram
-                if !args.is_empty() { fail .InvalidArgument }
+                node.roi = media.filter.parse_scope_args(args)?
             }
             "null" => { if !args.is_empty() { fail .InvalidArgument } }
             _ if media.filter.is_realtime_video(name) => {}
@@ -363,6 +365,10 @@ priv fn studio_render(
         node.id = Studio.open(studio_effect_id(node.kind)?, frame.width, frame.height, node.amount)
         if node.id == 0 { fail .Unsupported }
         if node.kind == .Convolve && Studio.taps(node.id, node.taps) == 0 { fail .Unsupported }
+        if node.kind == .Histogram {
+            let roi = node.roi.resolve(frame)?
+            if Studio.scope_rect(node.id, roi.x, roi.y, roi.width, roi.height) == 0 { fail .Unsupported }
+        }
         node.width = frame.width
         node.height = frame.height
     }

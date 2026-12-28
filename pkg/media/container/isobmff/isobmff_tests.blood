@@ -1223,6 +1223,20 @@ test "isobmff: positive-delay B-frame elst preserves media_time and final pictur
     assert dp[0].timing.dts == .Some(126_000) && dp[0].timing.pts == .Some(132_000)
     assert dp[5].timing.dts == .Some(141_000) && dp[5].timing.pts == .Some(150_000)
     assert dp[6].timing.dts == .Some(144_000) && dp[6].timing.pts == .Some(147_000)
-    // Verify elst entry 1 has media_time == 6000 (first_pts - first_dts) and empty edit == 132000.
     assert di.streams[0].start_time == .Some(132_000)
+
+    // The empty edit and the full presentation span count toward both headers.
+    let ftyp = mp4_read_box_header(bytes, 0, bytes.len())?
+    let moov = mp4_read_box_header(bytes, ftyp.end, bytes.len())?
+    let mvhd = mp4_read_box_header(bytes, moov.body_start(), moov.end)?
+    let (scale, duration) = mp4_parse_mvhd(bytes, mvhd.body_start(), mvhd.end)?
+    let trak = mp4_read_box_header(bytes, mvhd.end, moov.end)?
+    let tkhd = mp4_read_box_header(bytes, trak.body_start(), trak.end)?
+    let (fb, p) = mp4_read_full_box(bytes, tkhd.body_start(), tkhd.end)?
+    let parsed = mp4_parse_trak(bytes, trak.body_start(), trak.end, 2, DemuxOptions.default())?
+    assert parsed.edits.len() == 2
+    assert parsed.edits[0].segment_duration == 132_000 && parsed.edits[0].media_time == -1
+    assert parsed.edits[1].segment_duration == 21_000 && parsed.edits[1].media_time == 6_000
+    assert scale == 90_000 && duration == 153_000
+    assert fb.version == 0 && mp4_read_u32_be(bytes, p + 16, tkhd.end)? == 153_000
 }

@@ -11,6 +11,7 @@ priv extern service Studio {
     fn copy(id: u64, mut y: [u8], mut u: [u8], mut v: [u8]) -> u32 = "bmedia_studio_copy"
     fn close(id: u64) = "bmedia_studio_close"
     fn scope_rect(id: u64, x: u32, y: u32, w: u32, h: u32) -> u32 = "bmedia_studio_region"
+    fn mask(id: u64, data: [u8]) -> u32 = "bmedia_studio_mask"
     fn grain(id: u64, table: [i16], limited: u32) -> u32 = "bmedia_studio_grain"
     fn taps(id: u64, values: [i16]) -> u32 = "bmedia_studio_taps"
     fn curve(id: u64, table: [f64]) -> u32 = "bmedia_studio_curve"
@@ -65,11 +66,13 @@ priv enum StudioKind {
     Grain
     Edge
     SdrToHdr
+    DepthBlur
+    PersonBlur
     Depth
 }
 
 // Wire values shared with the effect enumeration in native/studio.m.
-// Blood graph nodes and external mattes never open an Apple session.
+// Blood nodes and the portable external-matte compositor need no session.
 priv fn studio_effect_id(kind: StudioKind) -> u32 fails { media.core.Error } {
     match kind {
         .Temporal => 1
@@ -86,6 +89,8 @@ priv fn studio_effect_id(kind: StudioKind) -> u32 fails { media.core.Error } {
         .Grain => 12
         .Edge => 13
         .SdrToHdr => 14
+        .DepthBlur => 15
+        .PersonBlur => 16
         .Blood | .Depth => fail .InvalidArgument
     }
 }
@@ -203,6 +208,13 @@ priv fn studio_nodes(spec: str, limits: media.core.Limits) -> Vec<StudioNode> fa
             "vtrotate" => {
                 node.kind = .Rotate
                 node.amount = studio_orient(args)?
+            }
+            "mtldepth" | "mtlperson" => {
+                studio_external_mask_args(args)?
+                node.portrait = media.filter.parse_portrait_args(args)?
+                if node.portrait.mode != .Blur { fail .InvalidArgument }
+                node.kind = if name == "mtldepth" { StudioKind.DepthBlur } else { StudioKind.PersonBlur }
+                node.amount = node.portrait.radius
             }
             "depth" => {
                 node.kind = .Depth
@@ -327,11 +339,12 @@ priv fn studio_mask(
 
 priv fn studio_can_link(kind: StudioKind) -> bool {
     kind is .Temporal | .Upscale | .Rotate | .Curves | .HdrToSdr | .Detail | .Convolve | .Grain | .Edge | .SdrToHdr
+        | .DepthBlur | .PersonBlur
 }
 
 priv fn studio_render(
     mut node: StudioNode, move frame: media.core.VideoFrame, limits: media.core.Limits,
-    upstream: u64, keep_native: bool,
+    upstream: u64, keep_native: bool, mask: [u8],
 ) -> media.core.VideoFrame needs { Studio, std.sys.Fs, std.sys.Stdio } fails { media.core.Error } {
     let incoming = if node.kind == .HdrToSdr { media.core.PixelFormat.Yuv420p10Le } else { media.core.PixelFormat.Yuv420p }
     if frame.format != incoming || frame.planes.len() != 3 || frame.strides.len() != 3 ||
@@ -373,6 +386,9 @@ priv fn studio_render(
         node.height = frame.height
     }
     if node.width != frame.width || node.height != frame.height { fail .InvalidArgument }
+    if node.kind == .DepthBlur {
+        if mask.len() != pixels || Studio.mask(node.id, mask) == 0 { fail .Unsupported }
+    }
     if node.kind == .Grain {
         // This processor handles the seeded, constant-strength 8-bit profile.
         // Coded AV1 and AFGS1 instructions require the stateful Blood filter.
@@ -468,11 +484,14 @@ priv fn studio_tick(
     for i in 0..nodes.len() {
         let name = nodes[i].context.filter_name
         if name == "null" { continue }
-        if nodes[i].kind == .Depth {
+        let mask: Vec<u8> = []
+        if nodes[i].kind is .Depth | .DepthBlur {
             let .Some(map) = std.mem.replace(mut depth, .None) else { fail .InvalidArgument }
-            let mask = studio_matte(map, frame, limits)?
-            frame = studio_mask(frame, mask, nodes[i].portrait, limits)?
-            continue
+            mask = studio_matte(map, frame, limits)?
+            if nodes[i].kind == .Depth {
+                frame = studio_mask(frame, mask, nodes[i].portrait, limits)?
+                continue
+            }
         }
         if nodes[i].kind == .Blood {
             let step = media.filter.Handler.process(mut handler, nodes[i].context, .Video(move frame))?
@@ -484,7 +503,7 @@ priv fn studio_tick(
             let link = studio_can_link(nodes[i].kind) && i + 1 < nodes.len() &&
                 (nodes[i].kind == .SdrToHdr) == (nodes[i + 1].kind == .HdrToSdr) &&
                 studio_can_link(nodes[i + 1].kind)
-            frame = try { studio_render(mut nodes[i], move frame, limits, upstream, link)? } catch {
+            frame = try { studio_render(mut nodes[i], move frame, limits, upstream, link, mask)? } catch {
                 e => {
                     std.sys.Stdio.eprintln("studio: $name failed on frame ${nodes[i].context.processed_count} ($e)")
                     fail e
@@ -531,7 +550,7 @@ priv fn studio_video(spec: str, interval: u64, prefix: str, limits: media.core.L
     defer studio_close(nodes)
     let depth = Standby.format()
     let consumers = 0u64
-    for node in nodes { if node.kind == .Depth { consumers += 1 } }
+    for node in nodes { if node.kind is .Depth | .DepthBlur { consumers += 1 } }
     if consumers != (if depth.is_some() { 1u64 } else { 0u64 }) { fail .InvalidArgument }
     let snaps = Snapshots { interval, prefix: prefix.clone() }
     defer studio_close_snapshots(snaps)
@@ -787,15 +806,20 @@ priv fn studio_files(args: [str]) -> u64
 priv fn studio_cli(args: [str]) -> u8 needs { std.sys.Fs, Studio, Native, std.sys.Stdio } {
     if args.len() == 1 || (args.len() == 2 && args[1] == "--help") {
         std.sys.Stdio.eprintln("blood-media studio -i input.y4m -vf 'vtdenoise=strength=75,vtupscale=percent=150' out.y4m")
-        std.sys.Stdio.eprintln("  vtdenoise, visionflow, vtupscale, vtrotate, person, saliency, cigrade, cihistogram, visionstab and single-frame Blood filters")
-        std.sys.Stdio.eprintln("  mtlclarity, mtlfir15x9, citonemap=transfer=pq|hlg:peak=1000 (10-bit YUV420p input)")
-        std.sys.Stdio.eprintln("  Native video uses even progressive limited-range YUV420p, 8-bit unless the effect specifies 10-bit")
+        std.sys.Stdio.eprintln("  Use -vf for a linear chain of native effects and single-frame Blood filters.")
+        std.sys.Stdio.eprintln("  Start with even progressive limited-range 8-bit YUV420p. Device support varies.")
+        std.sys.Stdio.eprintln("  vtdenoise, visionflow, vtupscale, mtledgescale, vtrotate, saliency, visionstab")
+        std.sys.Stdio.eprintln("  mtlclarity, mtlfir15x9, mtlfilmgrain, person, cigrade=file=look.cube:reload=true, cihistogram")
+        std.sys.Stdio.eprintln("  mtlautohdr=transfer=pq:peak=1000:white=203 produces limited-range 10-bit YUV420p.")
+        std.sys.Stdio.eprintln("  citonemap=transfer=pq:peak=1000 accepts 10-bit input. Both accept pq or hlg.")
         std.sys.Stdio.eprintln("blood-media studio -i input.y4m -vf 'null' -snapshots 30 shot")
         std.sys.Stdio.eprintln("  Write shot-0.jpg, shot-30.jpg, ... through two hardware JPEG sessions")
         std.sys.Stdio.eprintln("blood-media studio -i camera.y4m -depth mask.y4m -vf 'depth=mode=blur:radius=12' out.y4m")
+        std.sys.Stdio.eprintln("  mtldepth=radius=12 and mtlperson=radius=12 keep foreground-aware blur on Metal")
         studio_program_help()
         std.sys.Stdio.eprintln("blood-media studio -i input.wav -af 'voiceisolation=mix=100:hq=true,broadcast=presence=3:deess=6' out.wav")
         std.sys.Stdio.eprintln("  Signed 16-bit PCM WAV, mono or stereo. Processor support depends on the device and OS.")
+        std.sys.Stdio.eprintln("  See docs/LIVE_STUDIO.md for options, required SDKs and device checks.")
         return 0
     }
     match try studio_files(args) {

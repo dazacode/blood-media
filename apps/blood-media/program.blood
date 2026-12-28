@@ -161,6 +161,9 @@ priv fn studio_record_program(dst: str, spec: str, delay: u32, limits: media.cor
 priv fn studio_program_help() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("blood-media studio -i input.y4m -live '[in]temporaldenoise,clarity[out]' -delay 2 out.y4m")
     std.sys.Stdio.eprintln("blood-media studio -i camera.y4m -i backup.y4m -live '[cam][aux]autoswitch=on=dark:hold=2[out]' -delay 2 program.y4m")
+    std.sys.Stdio.eprintln("  -live runs a portable clocked graph with one Y4M output. Select filters with blood-media filters.")
+    std.sys.Stdio.eprintln("  Try temporaldenoise, clarity, portrait, autoframe, stabilize, orient, edgescale or colorscope.")
+    std.sys.Stdio.eprintln("  autoswitch accepts on=dark|frozen|flash|cut|hud|any with an optional x:y:w:h region.")
     std.sys.Stdio.eprintln("  Use - for stdin (primary) or stdout (Y4M). Scope JSON and diagnostics go to stderr.")
     std.sys.Stdio.eprintln("  Match video rates. Inputs follow graph label order. Delay is in frames and defaults to zero.")
 }

@@ -14,6 +14,7 @@ test "studio front end rejects impossible options before opening processors" {
         "visionflow=search=1", "citonemap=peak=900", "citonemap=transfer=pq:transfer=hlg"
         "citonemap=transfer=pq:peak=10001", "mtlclarity=amount=4.1", "mtlfir15x9=taps='1 2'"
         "cihistogram=foo=1", "depth=source=alpha", "person=source=green", "depth=threshold=0.5"
+        "mtldepth=radius=0", "mtlperson=radius=129", "mtldepth=mode=cutout", "mtlperson=source=green"
         "cigrade=file=a:file=b", "citonemap=transfer=pq:peak=700:peak=900", "cigrade=reload=true", "[in]null[out]", "null;null"
     ] {
         assert (try studio_nodes(arg, limits)).is_err()

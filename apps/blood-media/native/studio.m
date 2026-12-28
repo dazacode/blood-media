@@ -10,7 +10,7 @@
 #import "Camera.h"
 #import "Luma.h"
 
-enum { Temporal = 1, Upscale, Rotate, People, Subject, Histogram, Flow, Curves, HdrToSdr, Detail, Convolve, Grain, Edge, SdrToHdr };
+enum { Temporal = 1, Upscale, Rotate, People, Subject, Histogram, Flow, Curves, HdrToSdr, Detail, Convolve, Grain, Edge, SdrToHdr, DepthBlur, PersonBlur };
 enum { MAX_EFFECTS = 32 };
 static bool analyzes(uint32_t kind) { return kind >= People && kind <= Flow; }
 static const OSType p010 = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
@@ -225,6 +225,13 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
             }
 #endif
             return NO;
+        case DepthBlur:
+        case PersonBlur:
+            detail = [[BMLuma alloc] initDefocus:amount];
+            if (!detail) return NO;
+            output = image(width, height, nv12, nil);
+            if (!output || kind == DepthBlur) return output != NULL;
+            __attribute__((fallthrough));
         case People:
             if (@available(macOS 12.0, *)) {
                 VNGeneratePersonSegmentationRequest *matte = [VNGeneratePersonSegmentationRequest new];
@@ -322,6 +329,8 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
     return NO;
 }
 - (BOOL)process {
+    if (kind == PersonBlur && ![self analyze:NULL count:0]) return NO;
+    if (kind == DepthBlur || kind == PersonBlur) return [detail apply:input to:output];
     if (kind == Detail || kind == Convolve || kind == Grain || kind == Edge || kind == SdrToHdr) return [detail apply:input to:output];
     if (kind == HdrToSdr) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
@@ -391,7 +400,7 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
 }
 
 - (BOOL)analyze:(uint8_t *)bytes count:(size_t)count {
-    if (!input || !bytes) return NO;
+    if (!input || (!bytes && kind != PersonBlur)) return NO;
     if (kind == Flow && count == ((width + 15) / 16) * ((height + 15) / 16) * 4) {
         if (@available(macOS 11.0, *)) {
             if (tick == 0) {
@@ -468,7 +477,7 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
     if (!request) return NO;
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCVPixelBuffer:input options:@{}];
     if (![handler performRequests:@[request] error:NULL]) return NO;
-    if (kind == People && count == (size_t)width * height) {
+    if (kind == PersonBlur || (kind == People && count == (size_t)width * height)) {
         if (@available(macOS 12.0, *)) {
             VNPixelBufferObservation *obs = (VNPixelBufferObservation *)request.results.firstObject;
             CVPixelBufferRef mask = obs.pixelBuffer;
@@ -478,7 +487,9 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
             const uint8_t *base = CVPixelBufferGetBaseAddress(mask);
             size_t stride = CVPixelBufferGetBytesPerRow(mask);
             bool valid = w && h && base && stride >= w;
-            if (valid) {
+            if (valid && kind == PersonBlur) {
+                valid = [detail setMask:base width:w height:h stride:stride];
+            } else if (valid) {
                 for (size_t y = 0; y < height; ++y) {
                     const uint8_t *row = base + (y * h / height) * stride;
                     for (size_t x = 0; x < width; ++x) bytes[y * width + x] = row[x * w / width];
@@ -633,7 +644,7 @@ static BMediaEffect *lookupEffect(uint64_t id) {
 
 uint64_t bmedia_studio_open(uint32_t kind, uint32_t width, uint32_t height, uint32_t amount) {
     @autoreleasepool {
-        if (kind < Temporal || kind > SdrToHdr || !width || !height || ((width | height) & 1) || width > 8192 || height > 8192 ||
+        if (kind < Temporal || kind > PersonBlur || !width || !height || ((width | height) & 1) || width > 8192 || height > 8192 ||
             (uint64_t)width * height > 33554432) return 0;
         BMediaEffect *s = [BMediaEffect new];
         s->width = width;
@@ -661,6 +672,18 @@ void bmedia_studio_close(uint64_t id) {
         BMediaEffect *s = effects[id % MAX_EFFECTS];
         if (s && s->token == id) effects[id % MAX_EFFECTS] = nil;
         pthread_mutex_unlock(&registry);
+    }
+}
+
+// Consume one synchronized foreground map. The Metal texture holds a copy
+// and is invalidated on dispatch so an unmatched tick cannot reuse a matte.
+uint32_t bmedia_studio_mask(uint64_t id, const uint8_t *bytes, size_t n) {
+    @autoreleasepool {
+        BMediaEffect *s = lookupEffect(id);
+        if (!s || s->kind != DepthBlur || !bytes || n != (size_t)s->width * s->height) return 0;
+        @synchronized(s) {
+            return [s->detail setMask:bytes width:s->width height:s->height stride:s->width];
+        }
     }
 }
 

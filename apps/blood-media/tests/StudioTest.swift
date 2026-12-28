@@ -206,6 +206,45 @@ func testMatte() throws {
     print("PASS synchronized depth, matte coverage and timestamp failure")
 }
 
+// Each plane has a flat background and a checkerboard foreground. A
+// normalized gather that gives any weight to a foreground sample would
+// contaminate the flat area, including the final column of each UV pair.
+func testDefocus() throws {
+    var plane = Data()
+    var focus = Data()
+    for p in 0..<3 {
+        let w = p == 0 ? width : width / 2, h = p == 0 ? height : height / 2
+        for y in 0..<h {
+            for x in 0..<w {
+                let foreground = x >= w / 2
+                let flat = [37, 86, 171][p]
+                let sample = foreground ? (x + y) % 2 == 0 ? 233 : 190 : flat
+                plane.append(UInt8(sample))
+                if p == 0 { focus.append(foreground ? 255 : 0) }
+            }
+        }
+    }
+    try movie("contour.y4m", width, height, "420mpeg2", [plane, plane, plane])
+    try movie("focus.y4m", width, height, "mono", [focus, Data(repeating:0,count:area), Data(repeating:255,count:area)])
+    let args = ["studio", "-i", "contour.y4m", "-depth", "focus.y4m", "-vf"]
+    try run(args + ["mtldepth=radius=12", "gpu-portrait.y4m"])
+    let result = try planes("gpu-portrait.y4m", count:3)
+    try check(result[0] == Array(plane), "a subject sample leaked into the background")
+    try check(result[2] == Array(plane), "a fully focused image must be byte-exact")
+    for start in [0,area,area+area/4] {
+        let w = start == 0 ? width : width/2
+        let sample = start + w/2 + 5
+        try check(result[1][sample] != plane[sample], "the new focus map did not blur a plane")
+    }
+    try run(args + ["vtrotate=180,mtldepth=radius=16,vtrotate=180", "native-portrait.y4m"])
+    let native = try planes("native-portrait.y4m", count:3)
+    try check(native[2] == Array(plane) && native[1] != native[2], "texture chain lost its map")
+    try run(["studio", "-i", "src.y4m", "-vf", "mtldepth=radius=4", "no-map.y4m"], reject:true)
+    try effect("mtlperson=radius=12", "vision-portrait.y4m")
+    _ = try planes("vision-portrait.y4m")
+    print("PASS Metal mask changes, sharp contours, NV12 chroma and Vision foreground blur")
+}
+
 func testScaleAndHdr() throws {
     let w = 96, h = 54
     let sw = w * 2, sh = h * 2
@@ -450,6 +489,7 @@ func suite() throws {
     try testPipes()
     try testMatte()
     if hardware {
+        try testDefocus()
         try testScaleAndHdr()
         try testApple()
         try testVoice()

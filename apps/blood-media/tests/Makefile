@@ -21,6 +21,6 @@ $(OUT)/studio-tests: StudioTest.swift
 	mkdir -p "$(OUT)"
 	xcrun swiftc -O -warnings-as-errors "$<" -o "$@"
 
-$(OUT)/camera-tests: CameraTest.m $(NATIVE)/studio.m $(NATIVE)/Camera.h $(NATIVE)/Luma.h $(NATIVE)/ScaleAndHDR.h
+$(OUT)/camera-tests: CameraTest.m $(NATIVE)/studio.m $(NATIVE)/Camera.h $(NATIVE)/Luma.h $(NATIVE)/ScaleAndHDR.h $(NATIVE)/Defocus.h
 	mkdir -p "$(OUT)"
 	xcrun clang $(FLAGS) CameraTest.m $(NATIVE)/studio.m $(addprefix -framework ,$(FRAMEWORKS)) -o "$@"

@@ -18,8 +18,8 @@ pub struct FilmGrainOptions {
 }
 
 /// Advance the synthetic AV1 luma seed without depending on container timestamps.
-pub fn FilmGrainOptions.seed_at(opts: FilmGrainOptions, index: u32) -> u16 {
-    let base = opts.seed.unwrap_or(1)
+pub fn FilmGrainOptions.seed_at(options: FilmGrainOptions, index: u32) -> u16 {
+    let base = options.seed.unwrap_or(1)
     ((base.to_u32() + 40503 * (index % 65536)) % 65536).to_u16()
 }
 

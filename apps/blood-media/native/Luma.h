@@ -87,10 +87,13 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
     }
 );
 #import "ScaleAndHDR.h"
+#import "Defocus.h"
 #undef BM_SOURCE
 
 @interface BMLuma : NSObject
 - (instancetype)initScale;
+- (instancetype)initDefocus:(uint32_t)radius;
+- (BOOL)setMask:(const uint8_t *)data width:(size_t)w height:(size_t)h stride:(size_t)stride;
 - (instancetype)initHDR:(uint32_t)config;
 - (instancetype)initWithKernel:(BOOL)kernel settings:(uint32_t)value;
 - (BOOL)setTaps:(const int16_t *)coefficients count:(size_t)n;
@@ -106,6 +109,7 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
     BOOL _ready;
     BOOL _chromaGrid;
     id<MTLBuffer> _pattern;
+    id<MTLTexture> _matte;
 }
 - (instancetype)initWithSource:(NSString *)source kernel:(NSString *)entry {
     self = [super init];
@@ -121,6 +125,30 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
     _ready = YES;
     return self;
 }
+- (instancetype)initDefocus:(uint32_t)radius {
+    self = [self initWithSource:defocusSource kernel:@"live_defocus"];
+    if (!self || !radius || radius > 128) return nil;
+    _chromaGrid = YES;
+    _config[0] = radius;
+    _ready = NO;
+    return self;
+}
+
+- (BOOL)setMask:(const uint8_t *)data width:(size_t)w height:(size_t)h stride:(size_t)stride {
+    if (!data || !w || !h || w > 8192 || h > 8192 || stride < w) return NO;
+    if (!_matte || _matte.width != w || _matte.height != h) {
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:w height:h mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead;
+        desc.storageMode = MTLStorageModeShared;
+        _matte = [_queue.device newTextureWithDescriptor:desc];
+        if (!_matte) return NO;
+    }
+    [_matte replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:data bytesPerRow:stride];
+    _ready = YES;
+    return YES;
+}
+
 - (instancetype)initScale {
     return [self initWithSource:edgeSource kernel:@"live_scale"];
 }
@@ -200,6 +228,10 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
     if (!run) return NO;
     [run setComputePipelineState:_pipeline];
     for (int i = 0; i < 4; ++i) [run setTexture:textures[i] atIndex:i];
+    if (_matte) {
+        [run setTexture:_matte atIndex:4];
+        _ready = NO;
+    }
     [run setBytes:_config length:sizeof _config atIndex:0];
     [run setBytes:_taps length:sizeof _taps atIndex:1];
     if (_pattern) [run setBuffer:_pattern offset:0 atIndex:2];

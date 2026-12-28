@@ -274,6 +274,28 @@ test "RMS windows use the sample clock and reject invalid PCM and timestamps" {
     assert (try extract_rms_loudness_pcm([[1e200]], 8_000, 0.0, 50, lim)) is .Err(.Malformed)
     let tiny = media.core.Limits { max_frame_bytes: 7 }
     assert (try extract_rms_loudness_pcm([[0.0]], 8_000, 0.0, 50, tiny)) is .Err(.LimitExceeded)
+    // A partial final AAC access unit leaves 640 padded samples after the
+    // 2,432 presented samples. Both readers must end on the same short window.
+    let wav = rms_test_wav_from_f64(rms_test_sine_wave(48_000, 2_432, 1_000.0, 0.5, 2), 48_000)?
+    let (m4a, _) = transcode(TranscodeConfig {
+        inputs: [InputSpec { data: move wav }]
+        output_format: .M4a
+        output_streams: [OutputStreamSpec { codec: .Some(.Aac) }]
+        fast_start: true
+        limits: lim.clone()
+    })?
+    let opts = RmsLoudnessOptions { window_ms: 50, max_windows: 2 }
+    let demuxer = media.container.Mp4Demuxer.from_bytes(m4a.clone(), media.container.DemuxOptions.default())?
+    let file_series = extract_rms_loudness_demuxer(mut demuxer, opts.clone())?
+    let stream_series = provide { media.io.Source.Memory(move m4a) } {
+        stream_extract_rms_loudness(.Some(.M4a), opts)?
+    }
+    for result in [move file_series, move stream_series] {
+        assert result.windows.len() == 2
+        assert result.windows[0].sample_count == 2_400
+        assert result.windows[1].sample_count == 32
+    }
+
     let acc = rms_acc_new(RmsLoudnessOptions { copyts: false })?
     rms_acc_configure(mut acc, 8_000, 2, .Some(1.0))?
     assert acc.base_sec == 0.0

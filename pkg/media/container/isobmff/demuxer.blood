@@ -39,6 +39,33 @@ priv struct Mp4ParsedTrack {
     pub tags: Vec<media.core.Tag>
 }
 
+/// AAC access units can extend past the single active edit. Report only the
+/// media tail excluded by that edit. Empty edits delay playback, and complex
+/// edits or an unknown media duration do not imply a simple padding count.
+priv fn mp4_aac_edit_tail(
+    edits: [Mp4EditEntry], duration: u64, timescale: u32, movie_timescale: u32, sample_rate: u32,
+) -> u32 fails { media.core.Error } {
+    if movie_timescale == 0 || timescale == 0 || sample_rate == 0
+        || duration == 0 || edits.is_empty() || edits.len() > 2
+    {
+        return 0
+    }
+    if edits.len() == 2 && edits[0].media_time != -1 { return 0 }
+    let edit = edits[edits.len() - 1]
+    if edit.media_time < 0 || edit.media_time.to_u64() >= duration
+        || edit.segment_duration == 0 || edit.rate_int != 1 || edit.rate_frac != 0
+    {
+        return 0
+    }
+    let tb = media.core.Rational { num: 1, den: sample_rate.to_i64() }
+    let span = mp4_u64_to_i64_checked(duration - edit.media_time.to_u64())?
+    let available = media.core.rescale_ts(span, media.core.Rational { num: 1, den: timescale.to_i64() }, tb, .NearHalfUp)?
+    let shown = media.core.rescale_ts(mp4_u64_to_i64_checked(edit.segment_duration)?,
+        media.core.Rational { num: 1, den: movie_timescale.to_i64() }, tb, .NearHalfUp)?
+    if shown <= 0 || available <= shown || available - shown > std.u32.MAX.to_i64() { return 0 }
+    (available - shown).to_u32()
+}
+
 /// Deferred top-level `moof` box range.
 @derive(Copy, Eq, Show)
 priv struct Mp4MoofSpan {
@@ -628,6 +655,9 @@ priv fn mp4_demuxer_parse(move data: Vec<u8>, options: DemuxOptions) -> Mp4Demux
                 if gapless is .Some(g) {
                     if ap.initial_padding == 0 { ap.initial_padding = g.initial_padding }
                     if ap.trailing_padding == 0 { ap.trailing_padding = g.trailing_padding }
+                }
+                if rt.desc.codec is .Aac && ap.trailing_padding == 0 {
+                    ap.trailing_padding = mp4_aac_edit_tail(rt.edits, rt.duration, rt.timescale, movie_timescale, ap.sample_rate)?
                 }
                 if ap.layout.channels_checked() > options.limits.max_channels.to_u32() {
                     fail .LimitExceeded

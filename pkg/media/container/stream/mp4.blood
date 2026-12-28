@@ -354,6 +354,9 @@ pub fn StreamMp4Demuxer.open(options: DemuxOptions) -> StreamMp4Demuxer needs { 
                     if ap.initial_padding == 0 { ap.initial_padding = g.initial_padding }
                     if ap.trailing_padding == 0 { ap.trailing_padding = g.trailing_padding }
                 }
+                if rt.desc.codec is .Aac && ap.trailing_padding == 0 {
+                    ap.trailing_padding = mp4_aac_edit_tail(rt.edits, rt.duration, rt.timescale, movie_timescale, ap.sample_rate)?
+                }
                 if ap.layout.channels_checked() > lim.max_channels.to_u32() {
                     fail .LimitExceeded
                 }

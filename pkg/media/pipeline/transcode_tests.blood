@@ -1476,7 +1476,7 @@ test "AAC MP4 edits trim priming and the final short block in both muxers" {
         // 5120 coded samples minus 2048 priming and 640 trailing.
         let d = media.container.Mp4Demuxer.from_bytes(bytes, media.container.DemuxOptions.default())?
         assert d.info().duration_us == .Some(50_667)
-        assert d.info().streams[0].params is .Audio(ap) && ap.initial_padding == 2_048
+        assert d.info().streams[0].params is .Audio(ap) && ap.initial_padding == 2_048 && ap.trailing_padding == 640
         assert d.roll_distance(0, 0) == -1 && d.roll_distance(0, 4) == -1
         assert d.read_packet()? is .Some(p) && p.timing.pts == .Some(-2_048) && p.discard
         let _ = d.read_packet()?

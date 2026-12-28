@@ -102,6 +102,7 @@ priv struct RmsAccumulator {
     pub channels: u16 = 0
     pub anchored: bool = false
     pub base_sec: f64 = 0.0
+    pub sample_limit: u64 = std.u64.MAX
     pub seg_samples: u64 = 0
     pub seg_win_index: u64 = 0
     pub win_start_sample: u64 = 0
@@ -121,6 +122,28 @@ priv fn rms_acc_new(opts: RmsLoudnessOptions) -> RmsAccumulator fails { media.co
         copyts: opts.copyts
         max_windows: if opts.max_windows < opts.limits.max_output_bytes / 48 { opts.max_windows } else { opts.limits.max_output_bytes / 48 }
     }
+}
+
+/// MP4 reports the AAC media duration before the presentation edits. The
+/// decoder already removes priming, so apply the resulting length to its
+/// output clock, including a possible flush or a completely padded last block.
+priv fn rms_track_acc(
+    opts: RmsLoudnessOptions, stream: media.core.StreamInfo, container: media.core.ContainerId,
+) -> RmsAccumulator fails { media.core.Error } {
+    let acc = rms_acc_new(opts)?
+    if !(stream.codec is .Aac) || !(container is .M4a | .Mp4 | .Mov | .ThreeGp | .Fmp4) {
+        return acc
+    }
+    let .Audio(ap) = stream.params else { return acc }
+    let .Some(ticks) = stream.duration else { return acc }
+    if ticks <= 0 || ap.sample_rate == 0 || !stream.time_base.is_positive() { return acc }
+    let tb = media.core.Rational { num: 1, den: ap.sample_rate.to_i64() }
+    let count = media.core.rescale_ts(ticks, stream.time_base, tb, .NearHalfUp)?
+    let padding = ap.initial_padding.to_u64() + ap.trailing_padding.to_u64()
+    if count > 0 && count.to_u64() >= padding {
+        acc.sample_limit = count.to_u64() - padding
+    }
+    acc
 }
 
 priv fn rms_window_end_sample(win_index: u64, sample_rate: u32, window_ms: u32) -> u64 {
@@ -344,7 +367,9 @@ priv fn rms_acc_feed_frame(
     pkt_pts_sec: Option<f64>,
     limits: media.core.Limits,
 ) fails { media.core.Error } {
-    let n_samp = af.sample_count.to_u64()
+    if acc.seg_samples >= acc.sample_limit { return }
+    let left = acc.sample_limit - acc.seg_samples
+    let n_samp = if af.sample_count.to_u64() < left { af.sample_count.to_u64() } else { left }
     if n_samp == 0 {
         return
     }
@@ -576,7 +601,7 @@ pub fn extract_rms_loudness_demuxer<D: media.container.Demuxer>(
         info.format,
         media.audio.DecodeConfig { limits: lim.clone() },
     )?
-    let acc = rms_acc_new(options.clone())?
+    let acc = rms_track_acc(options.clone(), target, info.format)?
     let pkt_count: u64 = 0
     while demuxer.read_packet()? is .Some(pkt) {
         if pkt_count >= lim.max_index_entries {
@@ -616,7 +641,7 @@ priv fn pstm_extract_rms_as(
         info.format,
         media.audio.DecodeConfig { limits: lim.clone() },
     )?
-    let acc = rms_acc_new(opts.clone())?
+    let acc = rms_track_acc(opts.clone(), target, info.format)?
     let pkt_count: u64 = 0
     while demuxer.read_packet()? is .Some(pkt) {
         if pkt_count >= lim.max_index_entries {

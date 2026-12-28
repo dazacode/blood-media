@@ -1,0 +1,140 @@
+/// Interpolate along the smaller diagonal gradient. Barycentric coordinates
+/// on the resulting two triangles are non-negative and sum to one. This
+/// bounds every sample by its four neighbors without a post-filter clamp.
+namespace media.filter
+
+@derive(Copy, Eq, Show)
+pub enum Orientation {
+    Identity
+    Mirror
+    Flip
+    HalfTurn
+    Clockwise
+    Counterclockwise
+    Transpose
+    Transverse
+}
+
+pub fn parse_orientation_args(args: [Arg]) -> Orientation fails { media.core.Error } {
+    if args.len() != 1 || !(args[0].key is .None | .Some("mode")) { fail .InvalidArgument }
+    match args[0].value {
+        "identity" => .Identity
+        "mirror" => .Mirror
+        "flip" => .Flip
+        "180" => .HalfTurn
+        "90" => .Clockwise
+        "270" => .Counterclockwise
+        "transpose" => .Transpose
+        "transverse" => .Transverse
+        _ => fail .InvalidArgument
+    }
+}
+
+/// The eight symmetries of the square. A quarter turn also inverts the SAR.
+pub fn apply_orientation(
+    move frame: media.core.VideoFrame, mode: Orientation, limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    let lay = fv2_validate_any_frame(frame, limits)?
+    let bytes = fv2_packed_frame_bytes(frame.width, frame.height, lay, limits)?
+    let sd = fv2_side_data_bytes_checked(frame.side_data, limits)?
+    let _ = fv2_check_output_budget(bytes, sd, limits)?
+    match mode {
+        .Identity => return frame
+        .Mirror => return apply_hflip(frame, limits)?
+        .Flip => return apply_vflip(frame, limits)?
+        .HalfTurn => {
+            let out = apply_hflip(frame, limits)?
+            return apply_vflip(out, limits)?
+        }
+        .Clockwise | .Counterclockwise | .Transpose | .Transverse => {}
+    }
+    let dir: TransposeMode = match mode {
+        .Clockwise => .Clock
+        .Counterclockwise => .Cclock
+        .Transpose => .CclockFlip
+        .Transverse => .ClockFlip
+        _ => fail .InvalidArgument
+    }
+    let out = apply_transpose(frame, dir, limits)?
+    if frame.sample_aspect_ratio.num > 0 && frame.sample_aspect_ratio.den > 0 {
+        out.sample_aspect_ratio = media.core.Rational {
+            num: frame.sample_aspect_ratio.den, den: frame.sample_aspect_ratio.num
+        }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct EdgeCoord {
+    pub first: u64
+    pub next: u64
+    pub phase: f64
+}
+
+priv fn edge_axis(index: u64, src: u64, dst: u64) -> EdgeCoord {
+    let p = std.f64.max(0.0, (index.to_f64() + 0.5) * src.to_f64() / dst.to_f64() - 0.5)
+    let i = std.num.min(p.to_u64(), src - 1)
+    EdgeCoord { first: i, next: std.num.min(i + 1, src - 1), phase: p - i.to_f64() }
+}
+
+priv fn edge_triangle(a: f64, b: f64, c: f64, d: f64, u: f64, v: f64) -> f64 {
+    let ad = std.f64.abs(a - d)
+    let bc = std.f64.abs(b - c)
+    if ad == bc {
+        // Equal gradients include linear ramps, for which bilinear is exact.
+        return (a * (1.0 - u) + b * u) * (1.0 - v) + (c * (1.0 - u) + d * u) * v
+    }
+    if ad < bc {
+        if u > v { a * (1.0 - u) + b * (u - v) + d * v }
+        else { a * (1.0 - v) + c * (v - u) + d * u }
+    } else {
+        if u + v < 1.0 { a * (1.0 - u - v) + b * u + c * v }
+        else { d * (u + v - 1.0) + b * (1.0 - v) + c * (1.0 - u) }
+    }
+}
+
+/// Edge-directed enlargement, including native interleaved UV and straight alpha.
+/// No kernel lobe extends past the four source samples.
+pub fn apply_edge_scale(
+    frame: media.core.VideoFrame, width: u32, height: u32, limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    let lay = fv2_validate_any_frame(frame, limits)?
+    if lay.is_float || frame.interlaced { fail .Unsupported }
+    if width < frame.width || height < frame.height { fail .InvalidArgument }
+    let _ = limits.check_dimensions(width, height)?
+    let bytes = fv2_packed_frame_bytes(width, height, lay, limits)?
+    let sd = fv2_side_data_bytes_checked(frame.side_data, limits)?
+    let _ = fv2_check_output_budget(bytes, sd, limits)?
+    let (out, _) = fv_allocate_frame(width, height, frame.format, limits)?
+    let bps = lay.bytes_per_sample.to_u64()
+    let hi = fv2_max_sample(lay.bit_depth)
+    for p in 0u64..lay.planes.to_u64() {
+        let (iw, ih, elem) = fv_plane_dims(lay, frame.width.to_u64(), frame.height.to_u64(), p.to_u8())
+        let (ow, oh, _) = fv_plane_dims(lay, width.to_u64(), height.to_u64(), p.to_u8())
+        media.core.check_byte_limit(ow * 24, limits.max_frame_bytes)?
+        let xs: Vec<EdgeCoord> = Vec.with_capacity(ow)
+        for x in 0u64..ow { xs.push(edge_axis(x, iw, ow)) }
+        for y in 0u64..oh {
+            let cy = edge_axis(y, ih, oh)
+            let top = cy.first * frame.strides[p]
+            let bot = cy.next * frame.strides[p]
+            for x in 0u64..ow {
+                let cx = xs[x]
+                for k in 0u64..(elem / bps) {
+                    let l = cx.first * elem + k * bps
+                    let r = cx.next * elem + k * bps
+                    let a = fv_read_sample_u16(frame.planes[p], top + l, lay).to_f64()
+                    let b = fv_read_sample_u16(frame.planes[p], top + r, lay).to_f64()
+                    let c = fv_read_sample_u16(frame.planes[p], bot + l, lay).to_f64()
+                    let d = fv_read_sample_u16(frame.planes[p], bot + r, lay).to_f64()
+                    let v = edge_triangle(a, b, c, d, cx.phase, cy.phase)
+                    let at = y * out.strides[p] + x * elem + k * bps
+                    fv_write_sample_u16(mut out.planes[p], at, fv2_round_clamp_u16(v, hi), lay)
+                }
+            }
+        }
+    }
+    let meta = apply_side_data_rule(frame.side_data, .TransformGeometry, limits)?
+    fv_clone_meta(frame, mut out, move meta)
+    out
+}

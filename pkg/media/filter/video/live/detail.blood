@@ -1,0 +1,136 @@
+/// Direct luma contrast, focus indication and programmable fixed-point convolution.
+namespace media.filter
+
+@derive(Copy, Show)
+pub struct ClarityOptions {
+    /// Gain on the difference between the centre and the four-neighbor mean.
+    pub amount: f64 = 0.5
+    /// Nonzero enables focus peaking. Threshold is in 8-bit code units.
+    pub peak: u8 = 0
+    /// Reverse each row, including interleaved chroma pairs.
+    pub flip: bool = false
+}
+
+pub fn parse_clarity_args(args: [Arg]) -> ClarityOptions fails { media.core.Error } {
+    let opts = ClarityOptions {}
+    for arg in args {
+        match arg.key {
+            .Some("amount") => opts.amount = fv_parse_f64(arg.value)?
+            .Some("peak") => opts.peak = fv2_parse_u8(arg.value)?
+            .Some("flip") => opts.flip = parse_bool(arg.value)?
+            _ => fail .InvalidArgument
+        }
+    }
+    if opts.amount < -1.0 || opts.amount > 4.0 { fail .InvalidArgument }
+    opts
+}
+
+priv fn live_clamp_range(frame: media.core.VideoFrame, lay: FvLayout) -> (i64, i64) {
+    if fv_effective_range(frame.color, lay) == .Limited {
+        let unit = 1i64 << (lay.bit_depth - 8).to_i64()
+        (16 * unit, 235 * unit)
+    } else {
+        (0, fv2_max_sample(lay.bit_depth).to_i64())
+    }
+}
+
+/// One luma write per output pixel. Horizontal flip is fused into luma writes.
+/// For semi-planar input each UV pair travels as one element.
+pub fn apply_clarity(
+    frame: media.core.VideoFrame, options: ClarityOptions, limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    let lay = live_validate(frame, limits)?
+    if !(options.amount >= -1.0 && options.amount <= 4.0) { fail .InvalidArgument }
+    let out = if options.flip { apply_hflip(frame, limits)? } else { fv2_clone_packed_frame(frame, lay, limits)? }
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let stride = frame.strides[0]
+    let b = lay.bytes_per_sample.to_u64()
+    let (lo, hi) = live_clamp_range(frame, lay)
+    let threshold = options.peak.to_i64() << (lay.bit_depth - 8).to_i64()
+    let gain = std.f64.round(options.amount * 1024.0).to_i64()
+    for y in 0u64..h {
+        let row = y * stride
+        let above = if y > 0 { row - stride } else { row }
+        let below = if y + 1 < h { row + stride } else { row }
+        for x in 0u64..w {
+            let col = x * b
+            let left = if x > 0 { col - b } else { col }
+            let right = if x + 1 < w { col + b } else { col }
+            let center = fv_read_sample_u16(frame.planes[0], row + col, lay).to_i64()
+            let a = fv_read_sample_u16(frame.planes[0], row + left, lay).to_i64()
+            let c = fv_read_sample_u16(frame.planes[0], row + right, lay).to_i64()
+            let d = fv_read_sample_u16(frame.planes[0], above + col, lay).to_i64()
+            let e = fv_read_sample_u16(frame.planes[0], below + col, lay).to_i64()
+            let laplacian = 4 * center - a - c - d - e
+            let v = if threshold > 0 && (laplacian >= threshold || laplacian <= -threshold) {
+                if center > (lo + hi) / 2 { lo } else { hi }
+            } else {
+                std.num.clamp(center + (laplacian * gain + 2048) / 4096, lo, hi)
+            }
+            let dx = if options.flip { w - 1 - x } else { x }
+            fv_write_sample_u16(mut out.planes[0], y * out.strides[0] + dx * b, v.to_u16(), lay)
+        }
+    }
+    out
+}
+
+/// Signed Q4.12 coefficients, nine rows of fifteen taps, in raster order.
+/// Coefficients aren't normalized. This permits zero-sum edge detectors.
+pub struct Fir15x9 {
+    priv taps: Vec<i16>
+}
+
+pub fn Fir15x9.new(taps: [i16], limits: media.core.Limits) -> Fir15x9 fails { media.core.Error } {
+    if taps.len() != 135 { fail .InvalidArgument }
+    media.core.check_byte_limit(270, limits.max_frame_bytes)?
+    Fir15x9 { taps: taps.to_vec() }
+}
+
+pub fn parse_fir15x9_args(args: [Arg], limits: media.core.Limits) -> Fir15x9 fails { media.core.Error } {
+    if args.len() != 1 || args[0].key != .Some("taps") { fail .InvalidArgument }
+    let raw = args[0].value
+    media.core.check_byte_limit(raw.len(), std.num.min(limits.max_probe_bytes, 1024u64))?
+    media.core.check_byte_limit(270, limits.max_frame_bytes)?
+    let taps: Vec<i16> = Vec.with_capacity(135)
+    for s in raw.split(" ") {
+        if s.is_empty() { continue }
+        if taps.len() == 135 { fail .InvalidArgument }
+        let n = fv_parse_i64(s)?
+        if n < -32768 || n > 32767 { fail .InvalidArgument }
+        taps.push(n.to_i16())
+    }
+    if taps.len() != 135 { fail .InvalidArgument }
+    Fir15x9 { taps: move taps }
+}
+
+/// Clamp-to-edge, no intermediate rounding. 135 × 32768 × 65535 fits in i64.
+pub fn Fir15x9.apply(
+    kernel: Fir15x9, frame: media.core.VideoFrame, limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    let lay = live_validate(frame, limits)?
+    let out = fv2_clone_packed_frame(frame, lay, limits)?
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let b = lay.bytes_per_sample.to_u64()
+    let max_code = fv2_max_sample(lay.bit_depth)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let acc: i64 = 0
+            for j in 0u64..9 {
+                let sy = fv2_clamp_coord(y.to_i64() + j.to_i64() - 4, h)
+                let offset = sy * frame.strides[0]
+                for i in 0u64..15 {
+                    let k = kernel.taps[j * 15 + i]
+                    if k == 0 { continue }
+                    let sx = fv2_clamp_coord(x.to_i64() + i.to_i64() - 7, w)
+                    let value = fv_read_sample_u16(frame.planes[0], offset + sx * b, lay)
+                    acc += k.to_i64() * value.to_i64()
+                }
+            }
+            let result = fv2_clamp_sample_i64((acc + 2048) / 4096, max_code)
+            fv_write_sample_u16(mut out.planes[0], y * out.strides[0] + x * b, result, lay)
+        }
+    }
+    out
+}

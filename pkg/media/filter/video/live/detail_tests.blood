@@ -1,0 +1,95 @@
+namespace media.filter
+
+priv fn live_gray(w: u32, h: u32, fill: u8, pts: i64) -> media.core.VideoFrame {
+    media.core.VideoFrame {
+        width: w, height: h, format: .Gray8
+        planes: [Vec.filled(w.to_u64() * h.to_u64(), fill)]
+        strides: [w.to_u64()]
+        timing: media.core.Timestamp {
+            pts: .Some(pts), duration: .Some(1), time_base: media.core.Rational { num: 1, den: 30 }
+        }
+        color: media.core.ColorDescriptor.srgb()
+        side_data: [media.core.SideData { kind: .Cea708, tag: "cc", data: [7, 8] }]
+    }
+}
+
+test "live temporal attenuates static noise without trailing cuts or retaining old metadata" {
+    let limits = media.core.Limits.strict()
+    let state = TemporalState.new(TemporalOptions { strength: 0.75, threshold: 24 })?
+    let a = state.process(live_gray(17, 19, 100, 0), limits)?
+    assert a.planes[0][0] == 100
+    let b = live_gray(17, 19, 108, 1)
+    b.side_data[0].data[0] = 99
+    let c = state.process(move b, limits)?
+    assert c.planes[0][0] == 104 && c.planes[0][322] == 104
+    assert c.side_data[0].data[0] == 99 && c.timing.pts == .Some(1)
+    let cut = state.process(live_gray(17, 19, 231, 2), limits)?
+    assert cut.planes[0][3] == 231
+    let seek = state.process(live_gray(17, 19, 229, 0), limits)?
+    assert seek.planes[0][3] == 229
+    state.reset()
+    assert state.process(live_gray(17, 19, 230, 1), limits)?.planes[0][3] == 230
+}
+
+test "live YUV padded stride and interleaved UV remain paired during peaking and mirroring" {
+    let limits = media.core.Limits.strict()
+    let f = live_gray(4, 2, 64, 0)
+    f.format = .Nv12
+    f.planes = [[40, 40, 100, 100, 99, 98, 40, 40, 100, 100], [10, 11, 23, 24]]
+    f.strides = [6, 4]
+    f.color = media.core.ColorDescriptor.bt709()
+    let out = apply_clarity(f, ClarityOptions { flip: true, peak: 50, amount: 0.0 }, limits)?
+    assert out.format == .Nv12 && out.planes[1] == [23u8, 24, 10, 11]
+    assert out.planes[0] == [100u8, 235, 235, 40, 100, 235, 235, 40]
+    assert out.side_data[0].kind == .Cea708 && out.timing == f.timing
+}
+
+test "live FIR checks all prefixes before accepting a 15 by 9 identity kernel" {
+    let lim = media.core.Limits.strict()
+    let taps: Vec<i16> = Vec.filled(135, 0)
+    taps[67] = 4096
+    for end in 0u64..135 { assert (try Fir15x9.new(taps[0..end], lim)) is .Err(media.core.Error.InvalidArgument) }
+    let k = Fir15x9.new(taps, lim)?
+    let frame = live_gray(3, 2, 45, 0)
+    frame.planes[0][1] = 189
+    let out = k.apply(frame, lim)?
+    assert out.planes[0] == frame.planes[0] && out.side_data[0].data == frame.side_data[0].data
+    let bad = media.core.Limits { max_frame_bytes: 269, ..lim }
+    assert (try Fir15x9.new(taps, bad)) is .Err(media.core.Error.LimitExceeded)
+    let raw = ""
+    for v in taps { raw.push("$v ") }
+    let args = [Arg { key: .Some("taps"), value: raw.clone() }]
+    let parsed = parse_fir15x9_args(args, lim)?
+    assert parsed.apply(frame, lim)?.planes[0] == frame.planes[0]
+    assert (try parse_fir15x9_args([Arg { key: .Some("taps"), value: "$raw 3" }], lim)).is_err()
+}
+
+test "live temporal and detail reject truncated and hostile plane layouts" {
+    let limits = media.core.Limits.strict()
+    let state = TemporalState.new(TemporalOptions {})?
+    for n in 0u64..6 {
+        let frame = live_gray(3, 2, 42, 0)
+        frame.planes[0].truncate(n)
+        assert (try apply_clarity(frame, ClarityOptions {}, limits)) is .Err(media.core.Error.Truncated)
+        assert (try state.process(move frame, limits)) is .Err(media.core.Error.Truncated)
+    }
+    let f = live_gray(3, 2, 42, 1)
+    f.strides[0] = std.u64.MAX
+    assert (try state.process(move f, limits)) is .Err(media.core.Error.LimitExceeded)
+    let small = media.core.Limits { max_output_bytes: 11, ..limits }
+    assert (try state.process(live_gray(3, 2, 1, 1), small)) is .Err(media.core.Error.LimitExceeded)
+}
+
+test "fuzz live camera frame sizes and denoiser parameters" (_seed: u64, mut random: std.Tape) {
+    let lim = media.core.Limits.strict()
+    let src = live_gray((random.pick(24) + 1).to_u32(), (random.pick(24) + 1).to_u32(), random.pick(256).to_u8(), 0)
+    let st = TemporalState.new(TemporalOptions { search: random.pick(9).to_u8() })?
+    let _ = st.process(src.clone(), lim)?
+    let src2 = src.clone()
+    src2.timing.pts = .Some(1)
+    let out = st.process(move src2, lim)?
+    assert out.planes[0] == src.planes[0]
+    let raw = random.pick(300)
+    let parsed = try parse_temporal_args([Arg { key: .Some("search"), value: "$raw" }])
+    assert parsed.is_ok() == (raw <= 8)
+}

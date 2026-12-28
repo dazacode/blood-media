@@ -1,0 +1,148 @@
+/// Per-node state for the causal video filters. Options (in particular 135
+/// signed coefficients) are parsed exactly once for the life of a graph.
+namespace media.filter
+
+priv enum LiveVideo {
+    Temporal(TemporalState)
+    Detail(ClarityOptions)
+    Kernel(Fir15x9)
+    Expand(AutoHdrOptions)
+    Portrait(PortraitOptions)
+    Camera(CameraState)
+    Orient(Orientation)
+    Enlarge(ScaleOptions)
+    Scope(ScopeRegion)
+}
+
+priv fn live_video_new(context: NodeContext) -> LiveVideo fails { media.core.Error } {
+    let args = context.args
+    match context.filter_name {
+        "temporaldenoise" => .Temporal(TemporalState.new(parse_temporal_args(args)?)?)
+        "clarity" => .Detail(parse_clarity_args(args)?)
+        "fir15x9" => .Kernel(parse_fir15x9_args(args, context.limits)?)
+        "autohdr" => .Expand(parse_autohdr_args(args)?)
+        "portrait" => .Portrait(parse_portrait_args(args)?)
+        "autoframe" | "stabilize" => {
+            let mode = if context.filter_name == "autoframe" { CameraMode.Follow } else { CameraMode.Stabilize }
+            .Camera(CameraState.new(parse_camera_args(args, mode)?)?)
+        }
+        "orient" => .Orient(parse_orientation_args(args)?)
+        "edgescale" => {
+            for arg in args {
+                match arg.key {
+                    .None | .Some("w") | .Some("width") | .Some("h") | .Some("height")
+                    | .Some("size") | .Some("s") => {}
+                    _ => fail .InvalidArgument
+                }
+            }
+            .Enlarge(parse_scale_args(args)?)
+        }
+        "colorscope" => .Scope(parse_scope_args(args)?)
+        _ => fail .Unsupported
+    }
+}
+
+priv fn LiveVideo.process(
+    mut effect: LiveVideo, move src: media.core.VideoFrame, limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    if effect is .Temporal(_) {
+        let .Temporal(state) = std.mem.replace(mut effect, .Orient(.Identity)) else { fail .InvalidArgument }
+        let out = try { state.process(move src, limits)? } catch {
+            e => { effect = .Temporal(move state); fail e }
+        }
+        effect = .Temporal(move state)
+        return move out
+    }
+    if effect is .Camera(_) {
+        let .Camera(camera) = std.mem.replace(mut effect, .Orient(.Identity)) else { fail .InvalidArgument }
+        let out = try { camera.process(src, .None, limits)? } catch {
+            e => { effect = .Camera(move camera); fail e }
+        }
+        effect = .Camera(move camera)
+        return move out
+    }
+    match effect {
+        .Temporal(_) | .Camera(_) => fail .InvalidArgument
+        .Detail(options) => apply_clarity(src, options, limits)?
+        .Kernel(kernel) => kernel.apply(src, limits)?
+        .Expand(options) => apply_autohdr(src, options, limits)?
+        .Portrait(options) => apply_portrait(src, options, limits)?
+        .Orient(mode) => apply_orientation(move src, mode, limits)?
+        .Enlarge(opts) => {
+            let (w, h) = resolve_scale_dimensions(src.width, src.height, opts.width_expr, opts.height_expr, limits)?
+            apply_edge_scale(src, w, h, limits)?
+        }
+        .Scope(roi) => apply_scope(move src, roi, limits)?
+    }
+}
+
+priv fn fstd_live_video(
+    mut handler: StandardHandler, context: NodeContext, move src: media.core.VideoFrame,
+) -> StepOutput fails { media.core.Error } {
+    fstd_expect_pad0(context)?
+    let (slot, st) = fstd_take_state(mut handler, context.node_id)
+    let effect = match st {
+        .Live(s) => move s
+        .Empty => live_video_new(context)?
+        other => {
+            handler.states[slot] = move other
+            fail .InvalidArgument
+        }
+    }
+    let out = try {
+        effect.process(move src, context.limits)?
+    } catch {
+        e => {
+            handler.states[slot] = .Live(move effect)
+            fail e
+        }
+    }
+    handler.states[slot] = .Live(move effect)
+    StepOutput.single(.Video(move out))
+}
+
+/// Auto-switch consumes one frame from each producer per presentation tick.
+/// Both pads are bounded by the same byte and item limits as overlay.
+priv fn fstd_live_switch(
+    mut handler: StandardHandler, context: NodeContext, move src: media.core.VideoFrame,
+) -> StepOutput fails { media.core.Error } {
+    if context.input_count != 2 || context.input_pad > 1 { fail .InvalidArgument }
+    let (slot, st) = fstd_take_state(mut handler, context.node_id)
+    let (director, pad0, pad1): (SceneDirector, Vec<media.core.VideoFrame>, Vec<media.core.VideoFrame>) = match st {
+        .Switch { director, pad0, pad1 } => (move director, move pad0, move pad1)
+        .Empty => (SceneDirector.new(parse_scene_args(context.args)?)?, [], [])
+        other => {
+            handler.states[slot] = move other
+            fail .InvalidArgument
+        }
+    }
+    let out = try {
+        fstd_queue_video_pair(mut pad0, mut pad1, context.input_pad, move src, context.limits)?
+        if !pad0.is_empty() && !pad1.is_empty() {
+            let .Some(a) = pad0.try_remove(0) else { fail .InvalidArgument }
+            let .Some(b) = pad1.try_remove(0) else { fail .InvalidArgument }
+            StepOutput.single(.Video(director.select(move a, move b, context.limits)?))
+        } else {
+            StepOutput.empty()
+        }
+    } catch {
+        e => {
+            handler.states[slot] = .Switch { director: move director, pad0: move pad0, pad1: move pad1 }
+            fail e
+        }
+    }
+    handler.states[slot] = .Switch { director: move director, pad0: move pad0, pad1: move pad1 }
+    move out
+}
+
+/// Replace a running LUT between frames. Parse before swapping, so an invalid
+/// live edit leaves the previous grade intact. Use a resolved graph node ID.
+pub fn StandardHandler.set_lut1d(
+    mut handler: StandardHandler, node_id: u32, data: str, limits: media.core.Limits,
+) fails { media.core.Error } {
+    let lut = media.color.parse_cube(data, limits)?
+    if !(lut is .OneD(_)) { fail .InvalidArgument }
+    let .Some(slot) = handler.node_slots.lookup(node_id) else { fail .InvalidArgument }
+    let .Lut3d { interpolation, .. } = handler.states[slot] else { fail .InvalidArgument }
+    handler.states[slot] = .Lut3d { lut: move lut, interpolation }
+}

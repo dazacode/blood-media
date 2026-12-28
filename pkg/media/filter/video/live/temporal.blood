@@ -1,0 +1,174 @@
+/// Causal motion-compensated temporal filtering. No RGB conversion or future frames.
+namespace media.filter
+
+@derive(Copy, Show)
+pub struct TemporalOptions {
+    /// Maximum history weight on a stationary pixel.
+    pub strength: f64 = 0.65
+    /// Reject residuals this large, in 8-bit code units.
+    pub threshold: u8 = 24
+    /// Search radius in pixels. Zero selects the co-sited filter.
+    pub search: u8 = 0
+}
+
+pub fn parse_temporal_args(args: [Arg]) -> TemporalOptions fails { media.core.Error } {
+    let opts = TemporalOptions {}
+    for arg in args {
+        match arg.key {
+            .Some("strength") => opts.strength = live_unit(arg.value)?
+            .Some("threshold") => opts.threshold = live_int(arg.value, 1, 255)?.to_u8()
+            .Some("search") => opts.search = live_int(arg.value, 0, 8)?.to_u8()
+            _ => fail .InvalidArgument
+        }
+    }
+    opts
+}
+
+/// One history frame per source. Reset at seeks and camera changes.
+pub struct TemporalState {
+    priv options: TemporalOptions
+    priv previous: Option<media.core.VideoFrame> = .None
+}
+
+pub fn TemporalState.new(options: TemporalOptions) -> TemporalState fails { media.core.Error } {
+    if !(options.strength >= 0.0 && options.strength <= 1.0) || options.threshold == 0 || options.search > 8 {
+        fail .InvalidArgument
+    }
+    TemporalState { options }
+}
+
+pub fn TemporalState.reset(mut state: TemporalState) {
+    state.previous = .None
+}
+
+@derive(Copy)
+priv struct BlockMotion {
+    pub dx: i64 = 0
+    pub dy: i64 = 0
+    pub error: u64 = 0
+}
+
+// Subsampled SAD search with an explicit cost for non-zero vectors. Flat
+// patches prefer the co-sited block. Edges are extended by replication.
+priv fn live_block_cost(
+    cur: media.core.VideoFrame, prev: media.core.VideoFrame, lay: FvLayout,
+    left: u64, top: u64, dx: i64, dy: i64,
+) -> u64 {
+    let sum = 0u64
+    let n = 0u64
+    let w = cur.width.to_u64()
+    let h = cur.height.to_u64()
+    for j in 0u64..4 {
+        let y = top + j * 4
+        if y >= h { break }
+        let py = fv2_clamp_coord(y.to_i64() + dy, h)
+        for i in 0u64..4 {
+            let x = left + i * 4
+            if x >= w { break }
+            let px = fv2_clamp_coord(x.to_i64() + dx, w)
+            sum += live_abs(live_sample(cur, lay, x, y), live_sample(prev, lay, px, py))
+            n += 1
+        }
+    }
+    (sum + n / 2) / n
+}
+
+priv fn live_motion(
+    cur: media.core.VideoFrame, prev: media.core.VideoFrame, lay: FvLayout,
+    left: u64, top: u64, radius: i64,
+) -> BlockMotion {
+    let best = BlockMotion { error: live_block_cost(cur, prev, lay, left, top, 0, 0) }
+    if radius == 0 || best.error <= 2 { return best }
+    let step = radius
+    while step > 0 {
+        let ox = best.dx
+        let oy = best.dy
+        for y in -1i64..2i64 {
+            for x in -1i64..2i64 {
+                let dx = ox + x * step
+                let dy = oy + y * step
+                if (x == 0 && y == 0) || dx < -radius || dx > radius || dy < -radius || dy > radius {
+                    continue
+                }
+                let cost = live_block_cost(cur, prev, lay, left, top, dx, dy)
+                if cost + 1 < best.error {
+                    best = BlockMotion { dx, dy, error: cost }
+                }
+            }
+        }
+        step /= 2
+    }
+    best
+}
+
+priv fn live_blend_block(
+    mut cur: media.core.VideoFrame, prev: media.core.VideoFrame, lay: FvLayout,
+    left: u64, top: u64, motion: BlockMotion, options: TemporalOptions,
+) {
+    let w = cur.width.to_u64()
+    let h = cur.height.to_u64()
+    let max_code = fv2_max_sample(lay.bit_depth).to_i64()
+    let threshold = options.threshold.to_i64() << (lay.bit_depth - 8).to_i64()
+    let weight = (options.strength * 256.0 + 0.5).to_i64()
+    let bps = lay.bytes_per_sample.to_u64()
+    for p in 0u64..lay.planes.to_u64() {
+        if p != 0 && !fv_plane_is_chroma(lay, p.to_u8()) { continue }
+        let (pw, ph, size) = fv_plane_dims(lay, w, h, p.to_u8())
+        let sx = if p == 0 { 1u64 } else { lay.sub_x.to_u64() }
+        let sy = if p == 0 { 1u64 } else { lay.sub_y.to_u64() }
+        let dx = motion.dx / sx.to_i64()
+        let dy = motion.dy / sy.to_i64()
+        for y in (top / sy)..std.num.min((top + 16) / sy, ph) {
+            let py = fv2_clamp_coord(y.to_i64() + dy, ph)
+            for x in (left / sx)..std.num.min((left + 16) / sx, pw) {
+                let px = fv2_clamp_coord(x.to_i64() + dx, pw)
+                for k in 0u64..(size / bps) {
+                    let at = y * cur.strides[p] + x * size + k * bps
+                    let ref_at = py * prev.strides[p] + px * size + k * bps
+                    let now = fv_read_sample_u16(cur.planes[p], at, lay).to_i64()
+                    let old = fv_read_sample_u16(prev.planes[p], ref_at, lay).to_i64()
+                    let d = if now > old { now - old } else { old - now }
+                    if d >= threshold { continue }
+                    let a = weight * (threshold - d) / threshold
+                    let value = (now * (256 - a) + old * a + 128) / 256
+                    fv_write_sample_u16(mut cur.planes[p], at, std.num.min(value, max_code).to_u16(), lay)
+                }
+            }
+        }
+    }
+}
+
+/// Consume one frame and return it immediately. The feedback buffer is a
+/// tightly packed copy, independent of the producer's strides or pool lease.
+pub fn TemporalState.process(
+    mut state: TemporalState, move frame: media.core.VideoFrame, limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    let lay = live_validate(frame, limits)?
+    if frame.interlaced { fail .Unsupported }
+    if state.options.strength == 0.0 { return frame }
+    let bytes = fv2_packed_frame_bytes(frame.width, frame.height, lay, limits)?
+    media.core.check_byte_limit(fv_checked_mul(bytes, 2)?, limits.max_output_bytes)?
+    if state.previous is .Some(prev) && live_history_compatible(frame, prev) {
+        // Estimate all vectors before writing, so neighboring blocks cannot
+        // feed back current-tick output into the motion search.
+        let cols = (frame.width.to_u64() + 15) / 16
+        let rows = (frame.height.to_u64() + 15) / 16
+        media.core.check_byte_limit(cols * rows * 24, limits.max_frame_bytes)?
+        let field: Vec<BlockMotion> = Vec.with_capacity(cols * rows)
+        for y in 0u64..rows {
+            for x in 0u64..cols {
+                field.push(live_motion(frame, prev, lay, x * 16, y * 16, state.options.search.to_i64()))
+            }
+        }
+        for y in 0u64..rows {
+            for x in 0u64..cols {
+                let v = field[y * cols + x]
+                if v.error < state.options.threshold.to_u64() {
+                    live_blend_block(mut frame, prev, lay, x * 16, y * 16, v, state.options)
+                }
+            }
+        }
+    }
+    state.previous = .Some(fv2_clone_packed_frame(frame, lay, limits)?)
+    frame
+}

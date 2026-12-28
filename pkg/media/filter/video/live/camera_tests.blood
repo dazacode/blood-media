@@ -1,0 +1,164 @@
+namespace media.filter
+
+priv fn live_rgba() -> media.core.VideoFrame {
+    let src = live_gray(2, 2, 0, 0)
+    src.format = .Rgba
+    src.planes = [[0, 255, 0, 255, 255, 0, 0, 255, 0, 0, 255, 63, 1, 1, 1, 0]]
+    src.strides = [8]
+    src
+}
+
+test "live portrait effects honor supplied depth and never blur the foreground" {
+    let lim = media.core.Limits.strict()
+    let src = live_rgba()
+    let keyed = apply_portrait(src, PortraitOptions { mode: .Cutout }, lim)?
+    assert keyed.planes[0][3] == 0 && keyed.planes[0][7] == 255
+    assert keyed.planes[0][11] == 63
+    let mask: Vec<u8> = [0, 255, 255, 0]
+    let blurred = apply_portrait_mask(src, mask, PortraitOptions { radius: 1 }, lim)?
+    assert blurred.planes[0][4] == 255 && blurred.planes[0][5] == 0
+    assert blurred.side_data[0].data == src.side_data[0].data
+    let viz = apply_portrait_mask(src, mask, PortraitOptions { mode: .Heatmap }, lim)?
+    assert viz.planes[0][2] == 255 && viz.planes[0][4] == 255
+    for n in 0u64..4 {
+        assert (try apply_portrait_mask(src, mask[0..n], PortraitOptions {}, lim)) is .Err(media.core.Error.Truncated)
+    }
+    let tiny = media.core.Limits { max_frame_bytes: 63, ..lim }
+    assert (try apply_portrait_mask(src, mask, PortraitOptions {}, tiny)) is .Err(media.core.Error.LimitExceeded)
+}
+
+test "live directional enlargement bounds steps and all eight orientations are distinct" {
+    let lim = media.core.Limits.strict()
+    let f = live_gray(3, 2, 0, 0)
+    f.planes[0] = [1, 2, 3, 4, 5, 6]
+    let expected: Vec<Vec<u8>> = [
+        [1, 2, 3, 4, 5, 6], [3, 2, 1, 6, 5, 4], [4, 5, 6, 1, 2, 3],
+        [6, 5, 4, 3, 2, 1], [4, 1, 5, 2, 6, 3], [3, 6, 2, 5, 1, 4],
+        [1, 4, 2, 5, 3, 6], [6, 3, 5, 2, 4, 1],
+    ]
+    let names = ["identity", "mirror", "flip", "180", "90", "270", "transpose", "transverse"]
+    for i in 0..names.len() {
+        let mode = parse_orientation_args([Arg { value: names[i].clone() }])?
+        let out = apply_orientation(f.clone(), mode, lim)?
+        assert out.planes[0] == expected[i]
+        assert out.width == (if i < 4 { 3u32 } else { 2u32 })
+        assert out.side_data[0].data == f.side_data[0].data
+    }
+    f.planes[0] = [35, 35, 182, 35, 182, 182]
+    let up = apply_edge_scale(f, 11, 7, lim)?
+    for v in up.planes[0] { assert v >= 35 && v <= 182 }
+    assert up.planes[0][0] == 35 && up.planes[0][76] == 182
+    assert (try apply_edge_scale(f, std.u32.MAX, 4, lim)) is .Err(media.core.Error.LimitExceeded)
+}
+
+test "live framing follows a tracked presenter without requesting another frame" {
+    let lim = media.core.Limits.strict()
+    let cam = CameraState.new(CameraOptions { smoothing: 0.0, width: 9, height: 16, zoom: 1.0 })?
+    let src = live_gray(32, 16, 0, 0)
+    for y in 0u64..16 { for x in 24u64..32 { src.planes[0][y * 32 + x] = 255 } }
+    let right = cam.process(src, .Some(Subject { x: 0.95, y: 0.5 }), lim)?
+    assert right.width == 9 && right.height == 16
+    assert right.planes[0][8] == 255
+    assert right.timing == src.timing
+    let left = cam.process(src, .Some(Subject { x: 0.0, y: 0.5 }), lim)?
+    assert left.planes[0][8] == 0
+    assert (try cam.process(src, .Some(Subject { x: 0.9, width: 0.3, y: 0.0 }), lim)).is_err()
+}
+
+test "live causal stabilization compensates a two pixel jolt and resets on a hard cut" {
+    let lim = media.core.Limits.strict()
+    let cam = CameraState.new(CameraOptions { mode: .Stabilize, smoothing: 0.9, search: 3, zoom: 1.25 })?
+    let a = live_gray(40, 30, 0, 0)
+    let b = live_gray(40, 30, 0, 1)
+    for y in 0u64..30 {
+        for x in 0u64..38 {
+            let v = ((17 * x * x + y * 19 + 3 * y * y) % 256).to_u8()
+            a.planes[0][y * 40 + x] = v
+            b.planes[0][y * 40 + x + 2] = v
+        }
+    }
+    let first = cam.process(a, .None, lim)?
+    let second = cam.process(b, .None, lim)?
+    assert first.planes[0] == second.planes[0]
+    assert second.timing.pts == .Some(1)
+    let next = cam.process(live_gray(40, 30, 10, 2), .None, lim)?
+    assert next.planes[0][35] == 10
+    cam.reset()
+}
+
+test "live scope ROI counts and scene trigger hold, release and seek behavior" {
+    let lim = media.core.Limits.strict()
+    let src = live_rgba()
+    src.format = .Rgb24
+    src.planes = [[255, 0, 0, 1, 2, 3, 99, 98, 0, 255, 1, 4, 5, 6]]
+    src.strides = [8]
+    let roi = ScopeRegion { width: 1 }
+    let hist = measure_scope(src, roi, lim)?
+    assert hist.pixels == 2 && hist.bins[127] == 1 && hist.bins[0] == 1
+    assert hist.bins[128] == 1 && hist.bins[255] == 1 && hist.bins[256] == 2
+    let attached = apply_scope(src.clone(), roi, lim)?
+    assert attached.side_data.len() == 2 && attached.side_data[1].data.len() == 1536
+    assert std.bytes.load_u32_le(attached.side_data[1].data, 4 * 256) == 2
+    assert (try measure_scope(src, ScopeRegion { x: 1, width: std.u32.MAX }, lim)).is_err()
+    let scene = SceneDirector.new(SceneOptions {
+        trigger: .Hud, roi: ScopeRegion { width: 4, height: 4 }, hold: 2
+    })?
+    let live = live_gray(16, 16, 50, 0)
+    let hud = live_gray(16, 16, 50, 1)
+    for i in 0u64..4 { for j in 0u64..4 { hud.planes[0][16 * i + j] = 200 } }
+    let first = scene.observe(live, lim)?
+    assert !first.use_backup && !first.switched
+    let changed = scene.observe(hud, lim)?
+    assert changed.hud && changed.switched && changed.use_backup
+    hud.timing.pts = .Some(2)
+    assert scene.observe(hud, lim)?.use_backup
+    hud.timing.pts = .Some(3)
+    let end = scene.observe(hud, lim)?
+    assert !end.use_backup && end.switched
+    assert !scene.observe(live, lim)?.cut
+    let dark = SceneDirector.new(SceneOptions { trigger: .Dark })?
+    let out = dark.select(live_gray(8, 8, 0, 245), live_gray(8, 8, 100, 67), lim)?
+    assert out.planes[0][0] == 100 && out.timing.pts == .Some(245)
+}
+
+test "live auto HDR assigns genuine PQ and HLG transfer values and preserves captions" {
+    let lim = media.core.Limits.strict()
+    let src = live_rgba()
+    src.format = .Rgb24
+    src.strides = [6]
+    src.planes = [[0, 0, 0, 255, 255, 255, 80, 80, 80, 191, 191, 191]]
+    src.side_data.push(media.core.SideData { kind: .ContentLightLevel, data: [1, 2, 3, 4] })
+    for use_hlg in [false, true] {
+        let out = apply_autohdr(src, AutoHdrOptions { hlg: use_hlg, format: .Yuv444p10Le }, lim)?
+        assert out.color.is_hdr() && out.color.primaries == .Bt2020
+        assert out.side_data.len() == 1 && out.side_data[0].kind == .Cea708
+        let peak = std.bytes.load_u16_le(out.planes[0], 2)
+        let black = std.bytes.load_u16_le(out.planes[0], 0)
+        assert black >= 63 && black <= 65
+        if use_hlg {
+            assert peak >= 938 && peak <= 941
+        } else {
+            // BT.2100 PQ 1000 nits is signal 0.751827, code 723 in 10-bit narrow range.
+            assert peak >= 721 && peak <= 725
+        }
+        assert (try apply_autohdr(out, AutoHdrOptions {}, lim)) is .Err(media.core.Error.InvalidArgument)
+    }
+}
+
+test "fuzz live ROI, portrait matte and tiny tracking windows" (_seed: u64, mut random: std.Tape) {
+    let lim = media.core.Limits.strict()
+    let w = (1 + random.pick(11)).to_u32()
+    let h = (1 + random.pick(11)).to_u32()
+    let src = live_gray(w, h, random.pick(256).to_u8(), 0)
+    let roi = ScopeRegion { x: random.pick(14).to_u32(), y: random.pick(14).to_u32() }
+    let ok = try measure_scope(src, roi, lim)
+    assert ok.is_ok() == (roi.x < w && roi.y < h)
+    let n = w.to_u64() * h.to_u64()
+    let matte = Vec.filled(random.pick(n + 1), 255u8)
+    let r = try apply_portrait_mask(src, matte, PortraitOptions { mode: .Heatmap }, lim)
+    assert r.is_ok() == (matte.len() == n)
+    let opts = CameraOptions { mode: .Stabilize, search: 2 }
+    let st = CameraState.new(opts)?
+    let _ = st.process(src, .None, lim)?
+    let _ = st.process(src, .None, lim)?
+}

@@ -1,0 +1,98 @@
+/// Live camera effects work directly on the integer luma plane. Chroma,
+/// alpha, padding and the low bits of high-depth YUV never pass through RGB.
+namespace media.filter
+
+priv fn live_validate(
+    frame: media.core.VideoFrame,
+    limits: media.core.Limits,
+) -> FvLayout fails { media.core.Error } {
+    let lay = fv2_validate_any_frame(frame, limits)?
+    if lay.family == .Rgb || lay.is_float { fail .Unsupported }
+    let fb = fv2_packed_frame_bytes(frame.width, frame.height, lay, limits)?
+    let sd = fv2_side_data_bytes_checked(frame.side_data, limits)?
+    let _ = fv2_check_output_budget(fb, sd, limits)?
+    lay
+}
+
+priv fn live_history_compatible(cur: media.core.VideoFrame, prev: media.core.VideoFrame) -> bool {
+    if cur.width != prev.width || cur.height != prev.height || cur.format != prev.format ||
+       cur.color != prev.color || cur.timing.time_base != prev.timing.time_base {
+        return false
+    }
+    if cur.timing.pts is .Some(now) && prev.timing.pts is .Some(last) && now <= last {
+        return false
+    }
+    true
+}
+
+// The analysis grid is always in 8-bit code units, irrespective of the input depth.
+priv fn live_sample(frame: media.core.VideoFrame, lay: FvLayout, x: u64, y: u64) -> u8 {
+    let at = y * frame.strides[0] + x * lay.bytes_per_sample.to_u64()
+    let raw = fv_read_sample_u16(frame.planes[0], at, lay)
+    (std.num.min(raw, fv2_max_sample(lay.bit_depth)) >> (lay.bit_depth - 8).to_u16()).to_u8()
+}
+
+priv fn live_abs(a: u8, b: u8) -> u64 {
+    if a > b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+/// A bounded luma thumbnail for tracking. A box of four samples reduces
+/// aliasing without retaining decoded video frames in analysis nodes.
+priv struct Preview {
+    pub w: u64
+    pub h: u64
+    pub step: u64
+    pub data: Vec<u8>
+    pub width: u32
+    pub height: u32
+    pub format: media.core.PixelFormat
+    pub timing: media.core.Timestamp
+}
+
+priv fn live_preview(
+    frame: media.core.VideoFrame,
+    lay: FvLayout,
+    limits: media.core.Limits,
+) -> Preview fails { media.core.Error } {
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let step = std.num.max((w + 319) / 320, (h + 239) / 240)
+    let tw = (w + step - 1) / step
+    let th = (h + step - 1) / step
+    media.core.check_byte_limit(tw * th, limits.max_frame_bytes)?
+    let data = Vec.zeroed_u8(tw * th)
+    for j in 0u64..th {
+        let y = j * step
+        let by = std.num.min(y + step / 2, h - 1)
+        for i in 0u64..tw {
+            let x = i * step
+            let bx = std.num.min(x + step / 2, w - 1)
+            let sum = live_sample(frame, lay, x, y).to_u16() + live_sample(frame, lay, bx, y).to_u16()
+                + live_sample(frame, lay, x, by).to_u16() + live_sample(frame, lay, bx, by).to_u16()
+            data[j * tw + i] = ((sum + 2) / 4).to_u8()
+        }
+    }
+    Preview {
+        w: tw, h: th, step, data: move data
+        width: frame.width, height: frame.height, format: frame.format, timing: frame.timing
+    }
+}
+
+priv fn live_preview_matches(cur: Preview, prev: Preview) -> bool {
+    if cur.width != prev.width || cur.height != prev.height || cur.format != prev.format ||
+       cur.timing.time_base != prev.timing.time_base { return false }
+    if cur.timing.pts is .Some(now) && prev.timing.pts is .Some(last) && now <= last { return false }
+    true
+}
+
+priv fn live_unit(s: str) -> f64 fails { media.core.Error } {
+    let v = fv_parse_f64(s)?
+    if v < 0.0 || v > 1.0 { fail .InvalidArgument }
+    v
+}
+
+priv fn live_int(s: str, lo: u32, hi: u32) -> u32 fails { media.core.Error } {
+    let n = fv_parse_u32(s)?
+    if n < lo || n > hi { fail .InvalidArgument }
+    n
+}

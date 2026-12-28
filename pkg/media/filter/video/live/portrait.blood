@@ -1,0 +1,197 @@
+/// Mask-aware depth-of-field, cutouts and focus maps. The portable filter
+/// accepts an explicit matte, source alpha, or a soft green key. A host can
+/// supply a depth or person-segmentation map through apply_portrait_mask.
+namespace media.filter
+
+@derive(Copy, Eq, Show)
+pub enum PortraitMode {
+    Blur
+    Cutout
+    Heatmap
+}
+
+@derive(Copy, Show)
+pub struct PortraitOptions {
+    pub mode: PortraitMode = .Blur
+    pub radius: u32 = 12
+    pub alpha: bool = false
+    pub threshold: f64 = 0.13
+    pub feather: f64 = 0.12
+}
+
+pub fn parse_portrait_args(args: [Arg]) -> PortraitOptions fails { media.core.Error } {
+    let opts = PortraitOptions {}
+    for arg in args {
+        match arg.key {
+            .Some("mode") => opts.mode = match arg.value {
+                "blur" => .Blur
+                "cutout" => .Cutout
+                "heatmap" => .Heatmap
+                _ => fail .InvalidArgument
+            }
+            .Some("radius") => opts.radius = live_int(arg.value, 1, 128)?
+            .Some("source") => opts.alpha = match arg.value {
+                "alpha" => true
+                "green" => false
+                _ => fail .InvalidArgument
+            }
+            .Some("threshold") => opts.threshold = live_unit(arg.value)?
+            .Some("feather") => opts.feather = live_unit(arg.value)?
+            _ => fail .InvalidArgument
+        }
+    }
+    opts
+}
+
+priv fn portrait_validate(
+    frame: media.core.VideoFrame, options: PortraitOptions, limits: media.core.Limits,
+) -> FvLayout fails { media.core.Error } {
+    let lay = fv2_validate_any_frame(frame, limits)?
+    if options.radius < 1 || options.radius > 128 ||
+        !(options.threshold >= 0.0 && options.threshold <= 1.0 && options.feather >= 0.0 && options.feather <= 1.0) {
+        fail .InvalidArgument
+    }
+    let fb = fv2_packed_frame_bytes(frame.width, frame.height, lay, limits)?
+    let sd = fv2_side_data_bytes_checked(frame.side_data, limits)?
+    let pixels = frame.width.to_u64() * frame.height.to_u64()
+    let work = fv_checked_mul(pixels, 16)?
+    media.core.check_byte_limit(work, limits.max_frame_bytes)?
+    let _ = fv2_check_output_budget(std.num.max(fb, work), sd, limits)?
+    lay
+}
+
+priv fn portrait_key(r: f64, g: f64, b: f64, options: PortraitOptions) -> f64 {
+    let green = g - std.f64.max(r, b)
+    if green <= options.threshold { return 1.0 }
+    if options.feather == 0.0 { return 0.0 }
+    let t = fv_clamp01((green - options.threshold) / options.feather)
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+/// CPU fallback. An absent person detector is never replaced with a synthetic
+/// depth map. The matte derives from alpha or a chroma key explicitly.
+pub fn apply_portrait(
+    frame: media.core.VideoFrame, options: PortraitOptions, limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    let lay = portrait_validate(frame, options, limits)?
+    if options.alpha && !lay.has_alpha { fail .Unsupported }
+    let work = fv_to_rgba_f32(frame, limits)?
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let mask = Vec.zeroed_u8(w * h)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let at = y * work.strides[0] + x * 16
+            let m = if options.alpha {
+                fv_clamp01(fv_read_f32(work.planes[0], at + 12))
+            } else {
+                portrait_key(fv_read_f32(work.planes[0], at), fv_read_f32(work.planes[0], at + 4),
+                    fv_read_f32(work.planes[0], at + 8), options)
+            }
+            mask[y * w + x] = (m * 255.0 + 0.5).to_u8()
+        }
+    }
+    portrait_render(frame, lay, move work, mask, options, limits)?
+}
+
+/// Full-resolution, tightly packed mask with 0 = far/background and 255 = in focus.
+/// Mask bytes are borrowed only for this call. Soft edges survive the composite.
+pub fn apply_portrait_mask(
+    frame: media.core.VideoFrame, mask: [u8], options: PortraitOptions, limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    let lay = portrait_validate(frame, options, limits)?
+    let pixels = frame.width.to_u64() * frame.height.to_u64()
+    if mask.len() < pixels { fail .Truncated }
+    if mask.len() != pixels { fail .InvalidArgument }
+    let work = fv_to_rgba_f32(frame, limits)?
+    portrait_render(frame, lay, move work, mask, options, limits)?
+}
+
+priv fn portrait_blur(
+    mut work: media.core.VideoFrame, mask: [u8], radius: u32, limits: media.core.Limits,
+) fails { media.core.Error } {
+    // Two rings. Reject foreground taps to keep the outline out of the background.
+    let taps: [(i64, i64)] = [
+        (-2, 0), (2, 0), (0, -2), (0, 2), (-1, -1), (1, -1), (1, 1), (-1, 1),
+        (-4, 0), (4, 0), (0, -4), (0, 4), (-3, -3), (3, -3), (3, 3), (-3, 3),
+    ]
+    let w = work.width.to_u64()
+    let h = work.height.to_u64()
+    let stride = work.strides[0]
+    media.core.check_byte_limit(work.planes[0].len(), limits.max_frame_bytes)?
+    let src = work.planes[0].clone()
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let alpha = mask[y * w + x].to_f64() / 255.0
+            if alpha == 1.0 { continue }
+            let at = y * stride + x * 16
+            let r = radius.to_f64() * (1.0 - alpha) / 4.0
+            let total = 0.0
+            let sum = media.color.Vec3.zero()
+            for (dx, dy) in taps {
+                let px = fv2_clamp_coord(x.to_i64() + std.f64.round(dx.to_f64() * r).to_i64(), w)
+                let py = fv2_clamp_coord(y.to_i64() + std.f64.round(dy.to_f64() * r).to_i64(), h)
+                let p = py * stride + px * 16
+                let weight = (255 - mask[py * w + px]).to_f64() * fv_clamp01(fv_read_f32(src, p + 12))
+                sum.x += weight * fv_read_f32(src, p)
+                sum.y += weight * fv_read_f32(src, p + 4)
+                sum.z += weight * fv_read_f32(src, p + 8)
+                total += weight
+            }
+            if total <= 0.0 { continue }
+            let k = (1.0 - alpha) / total
+            fv_write_f32(mut work.planes[0], at, fv_read_f32(src, at) * alpha + sum.x * k)
+            fv_write_f32(mut work.planes[0], at + 4, fv_read_f32(src, at + 4) * alpha + sum.y * k)
+            fv_write_f32(mut work.planes[0], at + 8, fv_read_f32(src, at + 8) * alpha + sum.z * k)
+        }
+    }
+}
+
+priv fn portrait_render(
+    frame: media.core.VideoFrame, lay: FvLayout, move work: media.core.VideoFrame,
+    mask: [u8], options: PortraitOptions, limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    let color = frame.color
+    color.space = .Rgb
+    color.range = .Full
+    color.chroma_location = .Unspecified
+    let dst = frame.format
+    let rule: SideDataRule = .PreserveAll
+    if options.mode == .Blur {
+        portrait_blur(mut work, mask, options.radius, limits)?
+    } else {
+        dst = if lay.bit_depth > 8 { media.core.PixelFormat.Rgba64Le } else { media.core.PixelFormat.Rgba }
+        if options.mode == .Heatmap {
+            color = media.core.ColorDescriptor.srgb()
+            rule = .TransformColorSpace
+        } else if lay.family != .Rgb {
+            rule = .DropKinds([.Cicp, .IccProfile])
+        }
+        for y in 0u64..frame.height.to_u64() {
+            for x in 0u64..frame.width.to_u64() {
+                let at = y * work.strides[0] + x * 16
+                let m = mask[y * frame.width.to_u64() + x].to_f64() / 255.0
+                if options.mode == .Heatmap {
+                    fv_write_f32(mut work.planes[0], at, fv_clamp01(2.0 * m))
+                    fv_write_f32(mut work.planes[0], at + 4, 1.0 - std.f64.abs(2.0 * m - 1.0))
+                    fv_write_f32(mut work.planes[0], at + 8, fv_clamp01(2.0 - 2.0 * m))
+                    fv_write_f32(mut work.planes[0], at + 12, 1.0)
+                } else {
+                    let old = fv_clamp01(fv_read_f32(work.planes[0], at + 12))
+                    let a = if options.alpha { m } else { m * old }
+                    fv_write_f32(mut work.planes[0], at + 12, a)
+                }
+            }
+        }
+    }
+    work.color = color
+    let dst_col = if options.mode == .Blur { frame.color } else { color }
+    let out = media.color.convert_frame(work, media.color.ConvertConfig {
+        width: frame.width, height: frame.height, format: dst, dither: .None
+        src_color: color, dst_color: dst_col, linear_light_scale: false
+    }, limits)?
+    let data = apply_side_data_rule(frame.side_data, rule, limits)?
+    fv_clone_meta(frame, mut out, move data)
+    out.color = dst_col
+    out
+}

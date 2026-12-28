@@ -94,7 +94,7 @@ priv fn cmd_convert_hls(
         return 2
     }
     let ia = ca.inputs[0]
-    let is_stdin = ia.path == "-" || ia.path == "pipe:0"
+    let is_stdin = cli_is_stdin_path(ia.path)
     let in_fmt = if !ia.format.is_empty() {
         let f = media.pipeline.parse_container_id(ia.format)
         if f is .Unknown { fail .InvalidArgument }

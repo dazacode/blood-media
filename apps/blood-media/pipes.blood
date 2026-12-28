@@ -1,4 +1,4 @@
-/// Nonseekable adapters shared by the HLS and studio commands.
+/// Nonseekable adapters shared by remux, HLS and studio commands.
 namespace blood_media
 
 priv const CLI_STDIN_CHUNK: u64 = 65_536
@@ -38,9 +38,9 @@ priv layer CliStdin(): media.io.Source needs { std.sys.Stdio } {
     }
 }
 
-priv fn studio_input(path: str) -> bool { path is "-" | "pipe:0" }
+priv fn cli_is_stdin_path(path: str) -> bool { path is "-" | "pipe:0" }
 
-priv fn studio_output(path: str) -> bool { path is "-" | "pipe:1" }
+priv fn cli_is_stdout_path(path: str) -> bool { path is "-" | "pipe:1" }
 
 /// Forward binary frames immediately. A closed reader produces a normal
 /// media error and runs deferred session / recording cleanup.

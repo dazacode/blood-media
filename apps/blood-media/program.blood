@@ -126,11 +126,11 @@ priv fn studio_run_program(args: [str], limits: media.core.Limits) -> u64
         d.to_u32()
     } else if n == pad + 3 { 0u32 } else { fail .InvalidArgument }
     let _ = media.filter.LiveGraph.new(args[pad+1], delay, limits)?
-    if !studio_output(args[n-1]) && (try { std.sys.Fs.exists(args[n-1])? } catch { e => fail media.io.fs.map_io_error(e) }) {
+    if !cli_is_stdout_path(args[n-1]) && (try { std.sys.Fs.exists(args[n-1])? } catch { e => fail media.io.fs.map_io_error(e) }) {
         fail .InvalidArgument
     }
     if second {
-        if args[4].is_empty() || studio_input(args[4]) { fail .InvalidArgument }
+        if args[4].is_empty() || cli_is_stdin_path(args[4]) { fail .InvalidArgument }
         provide { media.io.fs.Source.File(args[4]) } {
             provide { Standby.Camera(limits) } {
                 return studio_primary_program(args[2], args[n-1], args[pad+1], delay, limits)?
@@ -144,7 +144,7 @@ priv fn studio_run_program(args: [str], limits: media.core.Limits) -> u64
 
 priv fn studio_primary_program(src: str, dst: str, spec: str, delay: u32, limits: media.core.Limits) -> u64
     needs { Standby, std.sys.Fs, std.sys.Stdio } fails { media.core.Error } {
-    if studio_input(src) {
+    if cli_is_stdin_path(src) {
         provide { CliStdin() } { return studio_record_program(dst, spec, delay, limits)? }
     }
     provide { media.io.fs.Source.File(src) } { studio_record_program(dst, spec, delay, limits)? }
@@ -152,7 +152,7 @@ priv fn studio_primary_program(src: str, dst: str, spec: str, delay: u32, limits
 
 priv fn studio_record_program(dst: str, spec: str, delay: u32, limits: media.core.Limits) -> u64
     needs { Standby, media.io.Source, std.sys.Fs, std.sys.Stdio } fails { media.core.Error } {
-    if studio_output(dst) {
+    if cli_is_stdout_path(dst) {
         provide { StudioOutput() } { return studio_program(spec, delay, limits)? }
     }
     provide { media.io.fs.Sink.Exclusive(dst, .None) } { studio_program(spec, delay, limits)? }

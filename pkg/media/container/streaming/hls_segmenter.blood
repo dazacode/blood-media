@@ -118,6 +118,7 @@ priv struct HlsWindowEntry {
 /// Per-stream timestamp unwrap and duration tracking state.
 priv struct HlsStreamTrack {
     pub info: media.core.StreamInfo
+    pub ts_cc: u8 = 0
     pub unwrap_offset: i64 = 0
     pub last_raw_ts: Option<i64> = .None
     pub last_dts_us: Option<i64> = .None
@@ -151,6 +152,8 @@ pub struct HlsSegmenter {
     priv force_cut_next: bool = false
     priv window: Vec<HlsWindowEntry>
     priv retained_expired: Vec<str>
+    priv ts_pat_cc: u8 = 0
+    priv ts_pmt_cc: u8 = 0
     priv fmp4_muxer: Option<Mp4Muxer> = .None
     priv init_bytes: Option<Vec<u8>> = .None
     priv init_emitted: bool = false
@@ -794,7 +797,14 @@ priv fn hls_mux_ts_segment(mut s: HlsSegmenter) -> Vec<u8> fails { media.core.Er
     // Pre-reserve approximate TS output size (188/184 overhead + PAT/PMT/PES headers) to avoid Bytes.grow churn.
     let est_ts = s.pending_bytes + (s.pending_bytes >> 4u64) + 4_096u64
     mux.reserve_bytes(est_ts)
+    // RFC 8216 section 3: a segment boundary does not reset TS continuity.
+    // Header emission writes both tables and creates the streams in track order.
+    mux.pat_cc = s.ts_pat_cc
+    mux.pmt_cc = s.ts_pmt_cc
     mux.write_header(ts_info)?
+    for i in 0..s.tracks.len() {
+        mux.streams[i].cc = s.tracks[i].ts_cc
+    }
 
     let pending = std.mem.replace(mut s.pending, [])
     let first_video_written = false
@@ -821,6 +831,11 @@ priv fn hls_mux_ts_segment(mut s: HlsSegmenter) -> Vec<u8> fails { media.core.Er
         mux.write_packet(out_pkt)?
     }
     mux.write_trailer()?
+    s.ts_pat_cc = mux.pat_cc
+    s.ts_pmt_cc = mux.pmt_cc
+    for i in 0..s.tracks.len() {
+        s.tracks[i].ts_cc = mux.streams[i].cc
+    }
     mux.into_bytes()
 }
 

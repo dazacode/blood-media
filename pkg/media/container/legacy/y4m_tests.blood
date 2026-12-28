@@ -168,3 +168,32 @@ test "fuzz y4m demuxer never traps" (seed: u64, mut random: std.Tape) {
         }
     }
 }
+
+test "Y4M Blood CICP signal survives copy and stays independent of bit depth" {
+    let lim = media.core.Limits.default()
+    for tag in ["XBMCICP=9:16:9", "XBMCICP=9:18:9", "XBMCICP=1:1:1"] {
+        let data = rawc_t_y4m_make_stream(4, 4, "420p10", "$tag Xvendor=1", 1, 48, false)
+        let d: Y4mDemuxer = MemoryDemuxer.from_bytes(data, DemuxOptions.default())?
+        let hdr = d.header().color_descriptor()
+        let expected = if tag == "XBMCICP=9:16:9" { media.core.ColorDescriptor.bt2100_pq() }
+            else if tag == "XBMCICP=9:18:9" { media.core.ColorDescriptor.bt2100_hlg() }
+            else { media.core.ColorDescriptor.bt709() }
+        assert hdr.primaries == expected.primaries && hdr.transfer == expected.transfer && hdr.space == expected.space
+        assert hdr.range == .Unspecified
+        let mux: Y4mMuxer = MemoryMuxer.from_options(MuxOptions.default())?
+        assert copy_container(mut d, mut mux, lim)? == 1
+        let (h, _) = y4m_parse_header(mux.as_bytes(), lim)?
+        let out = h.color_descriptor()
+        assert out.primaries == expected.primaries && out.transfer == expected.transfer && out.space == expected.space
+    }
+    let plain = rawc_t_y4m_make_stream(4, 4, "420p10", "", 1, 48, false)
+    let (head, _) = y4m_parse_header(plain, lim)?
+    assert head.color_descriptor().transfer == .Unspecified && head.color_descriptor().space == .Unspecified
+    for invalid in [
+        "XBMCICP=", "XBMCICP=9:16", "XBMCICP=9:16:9:", "XBMCICP=:9:1"
+        "XBMCICP=22:999:2", "XBMCICP=9:g:9", "XBMCICP=9:16:9 XBMCICP=1:1:1"
+    ] {
+        let data = rawc_t_y4m_make_stream(4, 4, "420p10", invalid, 1, 48, false)
+        assert (try y4m_parse_header(data, lim)).is_err()
+    }
+}

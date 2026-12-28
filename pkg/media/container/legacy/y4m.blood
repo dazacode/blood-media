@@ -33,8 +33,21 @@ pub struct Y4mHeader {
     pub pixel_format: media.core.PixelFormat
     pub chroma_location: media.core.ChromaLocation
     pub color_range: media.core.ColorRange
+    /// Optional Blood X extension. No signal characteristics are inferred from bit depth.
+    pub cicp: [u8; 3] = [2, 2, 2]
     pub frame_bytes: u64
     pub header_len: u64
+}
+
+/// The in-memory and streaming demuxers share this conversion.
+pub fn Y4mHeader.color_descriptor(h: Y4mHeader) -> media.core.ColorDescriptor {
+    media.core.ColorDescriptor {
+        primaries: media.core.ColorPrimaries.from_cicp(h.cicp[0])
+        transfer: media.core.ColorTransfer.from_cicp(h.cicp[1])
+        space: media.core.ColorSpace.from_cicp(h.cicp[2])
+        range: h.color_range
+        chroma_location: h.chroma_location
+    }
 }
 
 /// Computes the exact raw planar byte size of one Y4M frame, validating `width`/`height`
@@ -188,6 +201,37 @@ priv fn rawc_y4m_find_newline(data: [u8], from: u64, limits: media.core.Limits) 
     fail .Truncated
 }
 
+// Private Y4M stream extension XBMCICP=p:t:m. The decimal component
+// numbers have the H.273 meaning. Other readers can ignore the X token.
+// Limit each component before parsing and reject conflicting signals.
+priv fn rawc_y4m_cicp(data: [u8]) -> [u8; 3] fails { media.core.Error } {
+    if data.len() < 5 || data.len() > 11 { fail .Malformed }
+    let values: [u8; 3] = [0, 0, 0]
+    let at = 0u64
+    for j in 0u64..3 {
+        let first = at
+        while at < data.len() && data[at] != ':' { at += 1 }
+        if at == first || at - first > 3 { fail .Malformed }
+        let n = rawc_parse_ascii_u64(data[first..at])?
+        if n > 255 { fail .Malformed }
+        values[j] = n.to_u8()
+        if j < 2 {
+            if at == data.len() { fail .Malformed }
+            at += 1
+        }
+    }
+    if at != data.len() { fail .Malformed }
+    let c = media.core.ColorDescriptor {
+        primaries: media.core.ColorPrimaries.from_cicp(values[0])
+        transfer: media.core.ColorTransfer.from_cicp(values[1])
+        space: media.core.ColorSpace.from_cicp(values[2])
+    }
+    if c.primaries.to_cicp() != values[0] || c.transfer.to_cicp() != values[1] || c.space.to_cicp() != values[2] {
+        fail .Unsupported
+    }
+    values
+}
+
 /// Parses a Y4M stream header line and validates dimensions and frame byte size against `limits`.
 pub fn y4m_parse_header(data: [u8], limits: media.core.Limits) -> (Y4mHeader, Vec<media.core.Tag>) fails { media.core.Error } {
     if data.len() < 9 {
@@ -213,6 +257,8 @@ pub fn y4m_parse_header(data: [u8], limits: media.core.Limits) -> (Y4mHeader, Ve
     let pixel_format = media.core.PixelFormat.Yuv420p
     let chroma_location = media.core.ChromaLocation.Unspecified
     let color_range = media.core.ColorRange.Unspecified
+    let cicp: [u8; 3] = [2, 2, 2]
+    let has_cicp = false
     let tags: Vec<media.core.Tag> = []
 
     let pos: u64 = 10
@@ -273,7 +319,11 @@ pub fn y4m_parse_header(data: [u8], limits: media.core.Limits) -> (Y4mHeader, Ve
             pixel_format = cs.0
             chroma_location = cs.1
         } else if tag_byte == 'X' {
-            if val.len() >= 11 && rawc_ascii_eq_ci_bytes(val[0..11], b"COLORRANGE=") {
+            if val.len() >= 7 && rawc_ascii_eq_ci_bytes(val[0..7], b"BMCICP=") {
+                if has_cicp { fail .Malformed }
+                cicp = rawc_y4m_cicp(val[7..val.len()])?
+                has_cicp = true
+            } else if val.len() >= 11 && rawc_ascii_eq_ci_bytes(val[0..11], b"COLORRANGE=") {
                 let rv = val[11..val.len()]
                 if rawc_ascii_eq_ci_bytes(rv, b"FULL") {
                     color_range = .Full
@@ -310,6 +360,7 @@ pub fn y4m_parse_header(data: [u8], limits: media.core.Limits) -> (Y4mHeader, Ve
         pixel_format
         chroma_location
         color_range
+        cicp
         frame_bytes
         header_len: nl + 1
     }
@@ -423,10 +474,7 @@ impl MemoryDemuxer for Y4mDemuxer {
         } else {
             media.core.Rational.one()
         }
-        let color = media.core.ColorDescriptor {
-            range: hdr.color_range
-            chroma_location: hdr.chroma_location
-        }
+        let color = hdr.color_descriptor()
         let sb = StreamBuilder.new(0, .Video, .RawVideo)
             .with_time_base(tb)
             .with_default(true)
@@ -672,6 +720,13 @@ impl Muxer for Y4mMuxer {
             .Full => rawc_push_bytes_checked(mut line, b" XCOLORRANGE=FULL", max_line)?
             .Limited => rawc_push_bytes_checked(mut line, b" XCOLORRANGE=LIMITED", max_line)?
             .Unspecified => {}
+        }
+        if vp.color.primaries != .Unspecified || vp.color.transfer != .Unspecified || vp.color.space != .Unspecified {
+            let pri = vp.color.primaries.to_cicp().to_u64()
+            let trc = vp.color.transfer.to_cicp().to_u64()
+            let mat = vp.color.space.to_cicp().to_u64()
+            let code = " XBMCICP=$pri:$trc:$mat"
+            rawc_push_bytes_checked(mut line, std.bytes.of_str(code), max_line)?
         }
         if m.options.write_tags {
             for i in 0..info.tags.len() {

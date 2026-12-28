@@ -239,7 +239,7 @@ pub fn StreamY4mDemuxer.open(options: DemuxOptions) -> StreamY4mDemuxer needs { 
     } else {
         media.core.Rational.one()
     }
-    let color = media.core.ColorDescriptor { range: hdr.color_range, chroma_location: hdr.chroma_location }
+    let color = hdr.color_descriptor()
     let sb = StreamBuilder.new(0, .Video, .RawVideo)
         .with_time_base(tb)
         .with_default(true)
@@ -359,7 +359,7 @@ pub fn StreamY4mDemuxer.read_video_frame(
         .BottomFirst => (true, false)
         _ => (false, false)
     }
-    let color = media.core.ColorDescriptor { range: d.hdr.color_range, chroma_location: d.hdr.chroma_location }
+    let color = d.hdr.color_descriptor()
     .Some(media.core.VideoFrame {
         width: d.hdr.width
         height: d.hdr.height

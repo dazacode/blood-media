@@ -1,6 +1,7 @@
 // End-to-end tests against a compiled CLI. Use deterministic patterns and
 // explicitly constructed Y4M and PCM data, independent of the media codecs.
 import Foundation
+import Darwin
 import CoreGraphics
 import ImageIO
 
@@ -131,6 +132,61 @@ func testProgram() throws {
     try check(read("cam.y4m") == read("clock.y4m"), "existing file changed")
     try run(["studio", "-i", "src.y4m", "-live", "[a]colorscope=x=4:y=6:w=16:h=10[out]", "scope.y4m"])
     print("PASS switch, delayed drain, portable scope and exclusive recording")
+}
+
+func testPipes() throws {
+    let reference = read("cam.y4m")
+    let expected = read("clock.y4m")
+    let process = Process()
+    let input = Pipe(), output = Pipe(), logs = Pipe()
+    process.executableURL = binary
+    process.arguments = ["studio", "-i", "pipe:0", "-live", "[in]colorscope[out]", "-delay", "2", "pipe:1"]
+    process.standardInput = input
+    process.standardOutput = output
+    process.standardError = logs
+    try process.run()
+    defer { if process.isRunning { process.terminate() } }
+    let split = reference.range(of: Data("FRAME\n".utf8))!.lowerBound + 3 * (32 * 18 * 3 / 2 + 6)
+    for offset in stride(from:0,to:split,by:379) {
+        try input.fileHandleForWriting.write(contentsOf: reference[offset..<min(split,offset+379)])
+    }
+    // Three ticks in, one frame out. Keep stdin open until the delayed
+    // first frame has arrived. A reader that waits for EOF would hang here.
+    var pfd = pollfd(fd:output.fileHandleForReading.fileDescriptor,events:Int16(POLLIN),revents:0)
+    let firstSize = expected.range(of: Data("FRAME\n".utf8))!.lowerBound + 32 * 18 * 3 / 2 + 6
+    var first = Data()
+    while first.count < firstSize {
+        try check(poll(&pfd, 1, 8000) == 1, "live output waited for EOF")
+        var chunk = [UInt8](repeating: 0, count: firstSize - first.count)
+        let got = Darwin.read(pfd.fd, &chunk, chunk.count)
+        try check(got > 0, "stream stopped before first frame")
+        first.append(contentsOf: chunk.prefix(got))
+    }
+    try check(first == expected.prefix(firstSize), "wrong first frame while capture was active")
+    try input.fileHandleForWriting.write(contentsOf: reference[split...])
+    try input.fileHandleForWriting.close()
+    let tail = output.fileHandleForReading.readDataToEndOfFile()
+    let metadata = logs.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    try check(process.terminationStatus == 0 && first + tail == expected, "binary output or delayed tail changed")
+    try check(String(decoding:metadata, as:UTF8.self).contains("rgb128"), "missing stderr scope report")
+    try run(["studio","-i","cam.y4m","-i","backup.y4m","-live"],reject:true)
+    // Disconnect the consumer before the header is written. The writer
+    // should unwind normally instead of dying on SIGPIPE.
+    let child = Process(), closed = Pipe(), diagnostics = Pipe()
+    child.executableURL = binary
+    child.currentDirectoryURL = root
+    child.arguments = ["studio", "-i", "cam.y4m", "-live", "[in]null[out]", "-"]
+    child.standardOutput = closed.fileHandleForWriting
+    child.standardError = diagnostics
+    try closed.fileHandleForReading.close()
+    try child.run()
+    try closed.fileHandleForWriting.close()
+    let error = diagnostics.fileHandleForReading.readDataToEndOfFile()
+    child.waitUntilExit()
+    try check(child.terminationStatus != 0 && child.terminationReason == .exit && !error.isEmpty,
+              "disconnected stdout was ignored or killed the process")
+    print("PASS nonseekable input, output before EOF and clean binary stdout")
 }
 
 func testMatte() throws {
@@ -391,6 +447,7 @@ func suite() throws {
     defer { try? fs.removeItem(at: root) }
     try fixtures()
     try testProgram()
+    try testPipes()
     try testMatte()
     if hardware {
         try testScaleAndHdr()

@@ -716,17 +716,51 @@ priv fn studio_audio(spec: str, limits: media.core.Limits) -> u64
     written
 }
 
+// Resolve the main source after the optional auxiliary reader owns its
+// input. A second '-' would interleave reads from the same descriptor.
+priv fn studio_filter_input(
+    path: str, spec: str, audio: bool, interval: u64, prefix: str, limits: media.core.Limits,
+) -> u64 needs { Standby, Studio, Native, std.sys.Fs, std.sys.Stdio, media.io.Sink } fails { media.core.Error } {
+    if studio_input(path) {
+        provide { CliStdin() } {
+            if audio { return studio_audio(spec, limits)? }
+            return studio_video(spec, interval, prefix, limits)?
+        }
+    }
+    provide { media.io.fs.Source.File(path) } {
+        if audio { studio_audio(spec, limits)? }
+        else { studio_video(spec, interval, prefix, limits)? }
+    }
+}
+
+priv fn studio_filter_files(src: str, dst: str, spec: str, audio: bool, limits: media.core.Limits) -> u64
+    needs { Standby, Studio, Native, std.sys.Fs, std.sys.Stdio } fails { media.core.Error } {
+    if studio_output(dst) {
+        // This WAV muxer must seek back to finalize RIFF lengths.
+        if audio { fail .Unsupported }
+        provide { StudioOutput() } {
+            return studio_filter_input(src, spec, false, 0, "", limits)?
+        }
+    }
+    let exists = try { std.sys.Fs.exists(dst)? } catch { e => fail media.io.fs.map_io_error(e) }
+    if exists {
+        std.sys.Stdio.eprintln("studio refuses to overwrite an existing file")
+        fail .InvalidArgument
+    }
+    provide { media.io.fs.Sink.Exclusive(dst, .None) } {
+        studio_filter_input(src, spec, audio, 0, "", limits)?
+    }
+}
+
 priv fn studio_files(args: [str]) -> u64
     needs { std.sys.Fs, Studio, Native, std.sys.Stdio } fails { media.core.Error } {
     if args.len() == 8 && args[1] == "-i" && args[3] == "-depth" && args[5] == "-vf" {
-        if args[2].is_empty() || args[4].is_empty() || args[7].is_empty() { fail .InvalidArgument }
+        if args[2].is_empty() || args[4].is_empty() || studio_input(args[4]) || args[7].is_empty() { fail .InvalidArgument }
         let limits = media.core.Limits.default()
         let _ = studio_nodes(args[6], limits)?
         provide { media.io.fs.Source.File(args[4]) } {
             provide { Standby.Camera(limits) } {
-                provide { media.io.fs.Source.File(args[2]), media.io.fs.Sink.Exclusive(args[7], .None) } {
-                    return studio_video(args[6], 0, "", limits)?
-                }
+                return studio_filter_files(args[2], args[7], args[6], false, limits)?
             }
         }
     }
@@ -736,25 +770,17 @@ priv fn studio_files(args: [str]) -> u64
     if args.len() == 8 && args[1] == "-i" && args[3] == "-vf" && args[5] == "-snapshots" {
         let interval = parse_u64_arg(args[6])?
         if interval == 0 || args[2].is_empty() || args[7].is_empty() { fail .InvalidArgument }
-        provide { Standby.Off, media.io.fs.Source.File(args[2]), media.io.Sink.Memory(.None) } {
-            return studio_video(args[4], interval, args[7], media.core.Limits.default())?
+        provide { Standby.Off, media.io.Sink.Memory(.None) } {
+            return studio_filter_input(args[2], args[4], false, interval, args[7], media.core.Limits.default())?
         }
     }
     if args.len() != 6 || args[1] != "-i" || !(args[3] == "-vf" || args[3] == "-af") ||
-       args[2].is_empty() || args[5].is_empty() || args[2] == args[5] { fail .InvalidArgument }
+       args[2].is_empty() || args[5].is_empty() || (!studio_output(args[5]) && args[2] == args[5]) { fail .InvalidArgument }
     let limits = media.core.Limits.default()
     if args[3] == "-vf" { let _ = studio_nodes(args[4], limits)? }
     else { let _ = studio_voice_options(args[4], limits)? }
-    let exists = try { std.sys.Fs.exists(args[5])? } catch { e => fail media.io.fs.map_io_error(e) }
-    if exists {
-        std.sys.Stdio.eprintln("studio refuses to overwrite an existing file")
-        fail .InvalidArgument
-    }
-    provide { Standby.Off, media.io.fs.Source.File(args[2]) } {
-        provide { media.io.fs.Sink.Exclusive(args[5], .None) } {
-            if args[3] == "-vf" { studio_video(args[4], 0, "", limits)? }
-            else { studio_audio(args[4], limits)? }
-        }
+    provide { Standby.Off } {
+        studio_filter_files(args[2], args[5], args[4], args[3] == "-af", limits)?
     }
 }
 

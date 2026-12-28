@@ -2,43 +2,6 @@
 /// segment & playlist writes, and rolling-window expired-segment deletion.
 namespace blood_media
 
-priv const HLS_STDIN_CHUNK: u64 = 65_536
-
-priv fn hls_cli_new_pos() -> Shared<Mutex<u64>> {
-    Shared.new_mutex<u64>(0)
-}
-
-priv fn hls_cli_stdin_read(
-    mut pos: u64,
-    max_bytes: u64,
-    mut into: std.bytes.Bytes,
-) -> u64 needs { std.sys.Stdio } fails { media.core.Error } {
-    if max_bytes == 0 {
-        return 0
-    }
-    let step = if max_bytes < HLS_STDIN_CHUNK { max_bytes } else { HLS_STDIN_CHUNK }
-    let got = try { std.sys.Stdio.read_in_max(mut into, step)? } catch { e => fail media.io.fs.map_io_error(e) }
-    pos += got
-    got
-}
-
-/// Provides `media.io.Source` backed by standard input (`-i -` / `-i pipe:0`).
-priv layer HlsStdinSource(): media.io.Source needs { std.sys.Stdio } {
-    let pos: Shared<Mutex<u64>> = hls_cli_new_pos()
-    fn read_some(max_bytes: u64, mut into: std.bytes.Bytes) -> u64 fails { media.core.Error } {
-        Shared.with_mutex(pos) { p => hls_cli_stdin_read(mut p, max_bytes, mut into)? }
-    }
-    fn seek(_anchor: media.io.SeekFrom) -> u64 fails { media.core.Error } {
-        fail .Unsupported
-    }
-    fn size() -> Option<u64> {
-        .None
-    }
-    fn position() -> u64 {
-        Shared.with_mutex(pos) { p => p }
-    }
-}
-
 priv fn hls_cli_split_dir_file(path: str) -> (str, str) {
     let i = path.len()
     while i > 0 {
@@ -245,7 +208,7 @@ priv fn cmd_convert_hls(
     }
 
     let stats: media.pipeline.HlsLiveStats = if is_stdin {
-        provide { HlsStdinSource() } {
+        provide { CliStdin() } {
             let sess = media.pipeline.HlsLiveSession.open(live_cfg)?
             while sess.next_batch()? is .Some(batch) {
                 hls_cli_write_batch(out_dir, seg_dir, ca.hls_delete_segments, batch)?

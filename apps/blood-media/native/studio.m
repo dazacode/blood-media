@@ -16,6 +16,17 @@ static bool analyzes(uint32_t kind) { return kind >= People && kind <= Flow; }
 static const OSType p010 = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
 static const OSType nv12 = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 
+// The host validates CICP before dispatch. The grade operates on BT.709
+// code values and keeps the input matrix explicit even on linked surfaces.
+static void set709(CVPixelBufferRef buffer) {
+    CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2,
+                          kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2,
+                          kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                          kCVAttachmentMode_ShouldPropagate);
+}
+
 // All CoreVideo storage is session-owned. No Blood slice may escape a call.
 // This bridge accepts planar 8-bit or little-endian 10-bit 4:2:0 with independent row strides.
 static bool planes(CVPixelBufferRef pb, uint8_t *y, size_t ny, uint8_t *u, size_t nu,
@@ -356,6 +367,7 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
             if (!sdr) return NO;
             CGColorSpaceRef color = CGColorSpaceCreateWithName(kCGColorSpaceITUR_709);
             if (!color) return NO;
+            set709(output);
             [context render:sdr toCVPixelBuffer:output bounds:src.extent colorSpace:color];
             CGColorSpaceRelease(color);
             return YES;
@@ -366,6 +378,8 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
     if (kind == Curves) {
         if (@available(macOS 10.15, *)) {
             if (!grade) return NO;
+            set709(input);
+            set709(output);
             CIImage *src = [CIImage imageWithCVPixelBuffer:input];
             grade.inputImage = src;
             CIImage *result = grade.outputImage;
@@ -460,6 +474,7 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
         // half-float CIAreaHistogram. Read back only the small counter array.
         id<MTLCommandBuffer> cmd = [commands commandBuffer];
         if (!cmd) return NO;
+        set709(input);
         CIImage *src = [CIImage imageWithCVPixelBuffer:input];
         CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         if (!rgb) return NO;

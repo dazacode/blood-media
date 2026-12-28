@@ -33,6 +33,15 @@ priv fn studio_specs(spec: str, limits: media.core.Limits) -> Vec<media.filter.S
     std.mem.replace(mut graph.chains[0].filters, [])
 }
 
+// The native RGB bridge has one SDR interpretation. Missing tags may
+// inherit it, but never reinterpret an explicitly different component.
+priv fn studio_color_matches(src: media.core.ColorDescriptor, expected: media.core.ColorDescriptor) -> bool {
+    (src.primaries == .Unspecified || src.primaries == expected.primaries) &&
+    (src.transfer == .Unspecified || src.transfer == expected.transfer) &&
+    (src.space == .Unspecified || src.space == expected.space) &&
+    (src.range == .Unspecified || src.range == expected.range)
+}
+
 priv fn studio_render(
     mut node: StudioNode, move frame: media.core.VideoFrame, limits: media.core.Limits,
     upstream: u64, keep_native: bool, mask: [u8],
@@ -43,15 +52,20 @@ priv fn studio_render(
     if node.kind == .HdrToSdr {
         let source = if node.amount >= 65536 { media.core.ColorDescriptor.bt2100_hlg() }
                      else { media.core.ColorDescriptor.bt2100_pq() }
-        if frame.color.transfer != .Unspecified && frame.color.transfer != source.transfer { fail .InvalidArgument }
+        if !studio_color_matches(frame.color, source) { fail .InvalidArgument }
         frame.side_data = media.filter.apply_side_data_rule(frame.side_data, .TransformColorSpace, limits)?
         frame.color = media.core.ColorDescriptor.bt709()
     }
+    if node.kind is .SdrToHdr | .Curves | .Histogram {
+        let sdr = media.core.ColorDescriptor.bt709()
+        if !studio_color_matches(frame.color, sdr) { fail .Unsupported }
+        if node.kind == .Curves {
+            frame.side_data = media.filter.apply_side_data_rule(frame.side_data, .TransformColorSpace, limits)?
+            frame.color = media.core.ColorDescriptor { chroma_location: frame.color.chroma_location, ..sdr }
+        }
+    }
     let outgoing = if node.kind == .SdrToHdr { media.core.PixelFormat.Yuv420p10Le } else { media.core.PixelFormat.Yuv420p }
     if node.kind == .SdrToHdr {
-        let src = frame.color
-        if !(src.primaries is .Unspecified | .Bt709) || !(src.space is .Unspecified | .Bt709) ||
-            !(src.transfer is .Unspecified | .Bt709) { fail .Unsupported }
         frame.side_data = media.filter.apply_side_data_rule(frame.side_data, .TransformColorSpace, limits)?
         frame.color = if node.amount >> 28 != 0 { media.core.ColorDescriptor.bt2100_hlg() }
                       else { media.core.ColorDescriptor.bt2100_pq() }
@@ -287,7 +301,8 @@ priv fn studio_video(spec: str, interval: u64, prefix: str, limits: media.core.L
             info.streams[0].params = .Video(result)
             mux.write_header(info)?
         } else if frame.width != result.width || frame.height != result.height ||
-                  frame.format != result.format || frame.color != result.color { fail .Unsupported }
+                  frame.format != result.format || frame.color != result.color ||
+                  frame.sample_aspect_ratio != result.sample_aspect_ratio { fail .Unsupported }
         mux.write_y4m_frame(frame, out_bytes, out_rows, frame.side_data)?
         count += 1
     }

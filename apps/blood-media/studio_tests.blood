@@ -31,6 +31,24 @@ test "studio front end rejects impossible options before opening processors" {
     assert (try studio_result_dimensions(a[1], studio_small_frame(), limits)).is_err()
 }
 
+test "studio RGB bridge checks primaries, transfer, matrix and range independently" {
+    let sdr = media.core.ColorDescriptor.bt709()
+    assert studio_color_matches(media.core.ColorDescriptor.unspecified(), sdr)
+    assert studio_color_matches(sdr, sdr)
+    for other in [
+        media.core.ColorDescriptor { primaries: .Bt2020 }
+        media.core.ColorDescriptor { transfer: .Srgb }
+        media.core.ColorDescriptor { space: .Smpte170M }
+        media.core.ColorDescriptor { range: .Full }
+    ] {
+        assert !studio_color_matches(other, sdr)
+    }
+    let pq = media.core.ColorDescriptor.bt2100_pq()
+    assert studio_color_matches(media.core.ColorDescriptor { transfer: .Smpte2084 }, pq)
+    assert !studio_color_matches(media.core.ColorDescriptor { primaries: .Bt709, transfer: .Smpte2084 }, pq)
+    assert !studio_color_matches(media.core.ColorDescriptor.bt2100_hlg(), pq)
+}
+
 test "studio voice chain validates mix, ordering and unsupported effects" {
     let limits = media.core.Limits.default()
     let (model, eq) = studio_voice_options("voiceisolation=mix=30:hq=true,broadcast=presence=3:deess=6", limits)?

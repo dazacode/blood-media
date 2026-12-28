@@ -255,6 +255,17 @@ pub fn SceneDirector.select(
 ) -> media.core.VideoFrame fails { media.core.Error } {
     if primary.width != backup.width || primary.height != backup.height ||
        primary.format != backup.format || primary.color != backup.color { fail .InvalidArgument }
+    // Y4M records one aspect ratio in the stream header. Permit equivalent
+    // fractions without multiplying potentially large header values.
+    let a = primary.sample_aspect_ratio
+    let b = backup.sample_aspect_ratio
+    if a != b {
+        if !a.is_positive() || !b.is_positive() ||
+           media.core.Rational.from_pair(a.num, a.den)? != media.core.Rational.from_pair(b.num, b.den)? {
+            fail .InvalidArgument
+        }
+        backup.sample_aspect_ratio = a
+    }
     let _ = live_validate(backup, limits)?
     let report = state.observe(primary, limits)?
     if report.use_backup {

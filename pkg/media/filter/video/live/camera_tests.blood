@@ -121,6 +121,25 @@ test "live scope ROI counts and scene trigger hold, release and seek behavior" {
     assert out.planes[0][0] == 100 && out.timing.pts == .Some(245)
 }
 
+test "live switching validates sample aspect before advancing scene history" {
+    let lim = media.core.Limits.strict()
+    let dark = SceneDirector.new(SceneOptions { trigger: .Dark })?
+    let a = live_gray(8, 8, 0, 2)
+    let b = live_gray(8, 8, 75, 17)
+    a.sample_aspect_ratio = media.core.Rational { num: 8, den: 9 }
+    for ratio in [media.core.Rational.one(), media.core.Rational.unknown()] {
+        b.sample_aspect_ratio = ratio
+        assert (try dark.select(a.clone(), b.clone(), lim)) is .Err(media.core.Error.InvalidArgument)
+    }
+    b.sample_aspect_ratio = media.core.Rational { num: 16, den: 18 }
+    let bright = live_gray(8, 8, 170, 1)
+    bright.sample_aspect_ratio = a.sample_aspect_ratio
+    assert dark.select(move bright, b.clone(), lim)?.planes[0][0] == 170
+    let switched = dark.select(move a, move b, lim)?
+    assert switched.sample_aspect_ratio == media.core.Rational { num: 8, den: 9 }
+    assert switched.planes[0][0] == 75 && switched.timing.pts == .Some(2)
+}
+
 test "live auto HDR assigns genuine PQ and HLG transfer values and preserves captions" {
     let lim = media.core.Limits.strict()
     let src = live_rgba()

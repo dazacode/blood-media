@@ -103,7 +103,8 @@ priv fn studio_program(
             info.streams[0].params = .Video(result)
             mux.write_header(info)?
         } else if frame.width != result.width || frame.height != result.height ||
-                  frame.format != result.format || frame.color != result.color { fail .Unsupported }
+                  frame.format != result.format || frame.color != result.color ||
+                  frame.sample_aspect_ratio != result.sample_aspect_ratio { fail .Unsupported }
         mux.write_y4m_frame(frame, bytes, rows, frame.side_data)?
         emitted += 1
     }

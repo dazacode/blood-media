@@ -92,7 +92,9 @@ Use `on=dark`, `frozen`, `flash`, `cut`, `hud` or `any`. The HUD detector
 looks for a local change in the selected region. Set `idle` for the
 inactivity window, `change` for the change threshold, `dark` for the black
 level and `hold` for the minimum time on standby in ticks. The primary clock
-continues across switches. Both sources must deliver frames while on standby.
+continues across switches. Match size, pixel format, sample aspect ratio and
+color at the switch. Equivalent ratios such as 8:9 and 16:18 share the
+primary's header. Both sources must deliver frames while on standby.
 These rules detect visual events. Silence detection is a separate audio job.
 
 ### Follow a subject or supply a matte
@@ -152,12 +154,17 @@ from green dominance or a source alpha channel.
   old one when `reload=true`. After loading the first valid table, a failed
   edit leaves the last complete table active. The reader checks the file
   every frame in this mode. The embedded graph also accepts hot edits.
+- The native grade and RGB histogram use limited-range BT.709. Missing
+  primaries, transfer and matrix tags default to BT.709. Explicitly different
+  components are rejected. The grade writes limited range and `XBMCICP=1:1:1`
+  while the histogram leaves the video unchanged.
 - Native video effects start with even progressive limited-range 8-bit
   4:2:0 Y4M, apart from `citonemap` which takes limited-range 10-bit 4:2:0.
   `mtlautohdr` expands BT.709 sources to 10-bit PQ or HLG. `citonemap` uses
   Core Image headroom mapping to return to 8-bit BT.709. The explicit
-  transfer must agree with any source tag. `peak` and `white` use nits.
-  Choose the source's actual peak when mapping to SDR.
+  transfer must agree with any source tag. Tagged HDR inputs also need
+  BT.2020 primaries and a BT.2020 nonconstant-luminance matrix. The peak
+  and white levels use nits. Choose the source's actual peak when mapping to SDR.
 - The Y4M extension `XBMCICP=p:t:m` carries H.273 primaries, transfer and
   matrix codes. `9:16:9` signals BT.2020 PQ and `9:18:9` signals BT.2020 HLG.
   Readers that ignore custom X tags may need an explicit color override.

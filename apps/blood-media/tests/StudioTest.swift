@@ -41,8 +41,10 @@ func run(_ args: [String], reject: Bool = false, optional: Bool = false) throws 
 let width = 320, height = 180, area = width * height
 let offsets = [0, 4, -3, 4, 0, -4, 0, 3, -2, 0, 4, 0]
 
-func movie(_ file: String, _ w: Int, _ h: Int, _ format: String, _ frames: [Data]) throws {
-    var data = Data("YUV4MPEG2 W\(w) H\(h) F60:1 Ip A1:1 C\(format)\n".utf8)
+func movie(_ file: String, _ w: Int, _ h: Int, _ format: String, _ frames: [Data],
+           aspect: String = "1:1", cicp: String? = nil) throws {
+    let tags = cicp.map { " XBMCICP=" + $0 } ?? ""
+    var data = Data("YUV4MPEG2 W\(w) H\(h) F60:1 Ip A\(aspect) C\(format)\(tags)\n".utf8)
     for pixels in frames {
         data.append(contentsOf: "FRAME\n".utf8)
         data.append(pixels)
@@ -128,6 +130,23 @@ func testProgram() throws {
     try check(ys == [145,86,87,88,89,170], "unexpected source selection \(ys)")
     try run(["studio", "-i", "cam.y4m", "-i", "early.y4m", "-live", spec, "unexpected.y4m"], reject:true)
     try check(!fs.fileExists(atPath: path("unexpected.y4m").path), "failed switch left a partial program")
+    let frame = Data(repeating: 85, count: 32 * 18) + Data(repeating: 128, count: 32 * 9)
+    for aspect in ["4:3", "0:0", "2:2"] {
+        let aux = "backup-aspect-\(aspect.prefix(1)).y4m"
+        try movie(aux, 32, 18, "420mpeg2", Array(repeating: frame, count: 6), aspect: aspect)
+        let file = "program-\(aspect.prefix(1)).y4m"
+        let args = ["studio", "-i", "cam.y4m", "-i", aux, "-live", spec, file]
+        if aspect == "2:2" {
+            try run(args)
+            try check(read(file).starts(with: read("cam.y4m").prefix(while: { $0 != 10 })),
+                      "equivalent source changed the program aspect")
+            let program = try planes(file, 32, 18)
+            try check(program[2][0] == 85, "backup never selected")
+        } else {
+            try run(args, reject:true)
+            try check(!fs.fileExists(atPath: path(file).path), "aspect mismatch left a recording")
+        }
+    }
     try run(cmd + ["cam.y4m"], reject:true)
     try check(read("cam.y4m") == read("clock.y4m"), "existing file changed")
     try run(["studio", "-i", "src.y4m", "-live", "[a]colorscope=x=4:y=6:w=16:h=10[out]", "scope.y4m"])
@@ -298,6 +317,12 @@ func testScaleAndHdr() throws {
         let failed = "bad-transfer-\(kind).y4m"
         try run(["studio","-i",host,"-vf","citonemap=transfer=\(other)",failed],reject:true)
         try check(!fs.fileExists(atPath:path(failed).path), "mislabelled HDR accepted")
+        let matrix = "wrong-matrix-\(kind).y4m"
+        var mislabelled = read(host)
+        guard let field = mislabelled.range(of: Data(label.utf8)) else { throw NSError(domain:"CICP",code:1) }
+        mislabelled[field.upperBound - 1] = 49
+        try mislabelled.write(to: path(matrix),options:.withoutOverwriting)
+        try run(["studio","-i",matrix,"-vf",display,"rejected-\(kind).y4m"],reject:true)
         let raw = try run(["studio","-i",host,"-vf",display,"sdr-\(kind).y4m"],optional:true)
         if raw.contains("Unsupported") { continue }
         try effect("mtl" + prepare + "," + display, "direct-\(kind).y4m", from:"ramp.y4m")
@@ -309,6 +334,30 @@ func testScaleAndHdr() throws {
 // Synchronize edits to output ticks through the pipe, independent of disk
 // or GPU timing. The incomplete third edit must preserve the previous LUT.
 func testLiveCurves() throws {
+    let gray = Data(repeating: 65, count: 128 * 72) + Data(repeating: 128, count: 128 * 36)
+    // A saturated BT.709 red is distinguishable from its BT.601 codes
+    // even when a file happens to carry correct-looking output tags.
+    try Data("LUT_1D_SIZE 2\n0 0 0\n1 0 0\n".utf8).write(to: path("red.cube"))
+    let white = Data(repeating: 235, count: 128 * 72) + Data(repeating: 128, count: 128 * 36)
+    try movie("white.y4m", 128, 72, "420mpeg2", [white], cicp:"1:1:1")
+    try effect("cigrade=file=red.cube", "red.y4m", from:"white.y4m")
+    let red = try planes("red.y4m", 128, 72, count:1)[0]
+    for (offset, expected) in [(0,63), (128*72,102), (128*90,240)] {
+        try check(abs(Int(red[offset]) - expected) <= 2, "grade used a different YUV matrix")
+    }
+    let grade = "cigrade=file=invert.cube"
+    for code in ["9:1:1", "1:13:1", "1:1:6", "1:1:1", "2:1:2"] {
+        let src = "tagged-\(code).y4m", dst = "result-\(code).y4m"
+        try movie(src, 128, 72, "420mpeg2", [gray], cicp:code)
+        if code == "1:1:1" || code == "2:1:2" {
+            try effect(grade, dst, from:src)
+            let line = String(decoding: read(dst).prefix(while: { $0 != 10 }), as:UTF8.self)
+            try check(line.hasSuffix(" C420mpeg2 XCOLORRANGE=LIMITED XBMCICP=1:1:1"), "grade color \(line)")
+        } else {
+            try run(["studio","-i",src,"-vf",grade,dst],reject:true)
+            try check(!fs.fileExists(atPath:path(dst).path), "grade relabeled \(code)")
+        }
+    }
     let task = Process()
     let input = Pipe(), output = Pipe(), logs = Pipe()
     task.executableURL = binary
@@ -324,15 +373,15 @@ func testLiveCurves() throws {
     let header = Data("YUV4MPEG2 W128 H72 F60:1 Ip A1:1 C420mpeg2\n".utf8)
     let frame = Data("FRAME\n".utf8)
     let pixels = 128 * 72
-    let gray = Data(repeating: 65, count: pixels) + Data(repeating: 128, count: pixels / 2)
+    let graded = Data("YUV4MPEG2 W128 H72 F60:1 Ip A1:1 C420mpeg2 XCOLORRANGE=LIMITED XBMCICP=1:1:1\n".utf8)
     var levels = [UInt8]()
     for (i, table) in [normal, invert, "LUT_1D_SIZE 705\n0 0 0\n", normal].enumerated() {
         try Data(table.utf8).write(to: path("edit.cube"), options: .atomic)
         if i == 0 { try input.fileHandleForWriting.write(contentsOf: header) }
         try input.fileHandleForWriting.write(contentsOf: frame + gray)
         if i == 0 {
-            let echoed = try readStreaming(output, header.count)
-            try check(echoed == header, "grade changed Y4M format")
+            let echoed = try readStreaming(output, graded.count)
+            try check(echoed == graded, "grade omitted its output color space")
         }
         let tick = try readStreaming(output, frame.count + gray.count)
         try check(tick.starts(with: frame), "grade lost frame marker")
@@ -348,7 +397,7 @@ func testLiveCurves() throws {
     try check(String(decoding: log, as: UTF8.self).contains("skipped invalid LUT"), "bad edit was not reported")
     try check(levels[0] < 80 && levels[1] > 170 && levels[1] == levels[2] && levels[3] == levels[0],
               "grade replacement, rollback or recovery failed \(levels)")
-    print("PASS between-frame RGB edits, partial table rollback and recovery")
+    print("PASS BT.709 grading, per-frame RGB edits, partial table rollback and recovery")
 }
 
 // Exercise the same-frame gate, partial tiles, varying chroma, cuts and

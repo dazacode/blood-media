@@ -958,7 +958,7 @@ pub fn convert_frame(
     let in_ch = layout_channels_checked(in_layout)?
     let out_ch = layout_channels_checked(out_layout)?
 
-    // Fused zero-intermediate AVX2+FMA fast paths for `.F32p` LE -> stereo `.F32` / `.S16` LE
+    // Fused SIMD paths without intermediate planes for `.F32p` LE -> stereo `.F32` / `.S16` LE
     // (the hot path for AC-3 / E-AC-3 -> AAC and WAV transcoding).
     if in_format == .F32p && in_order == .Little && out_order == .Little
         && out_layout == .Stereo && (out_format == .F32 || out_format == .S16)

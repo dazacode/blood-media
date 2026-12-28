@@ -328,8 +328,31 @@ test "SIMD downmix and fused F32p conversion match scalar reference" {
     let simd51 = remix_channels(planar51, .Surround51Side, .Stereo, RemixOptions {}, lim)?
     assert simd51.len() == 2 && simd51[0].len() == frames && simd51[1].len() == frames
     for i in 0u64..frames {
-        assert std.f64.abs(simd51[0][i] - ref51[0][i]) <= 1.0e-13
-        assert std.f64.abs(simd51[1][i] - ref51[1][i]) <= 1.0e-13
+        assert simd51[0][i] == ref51[0][i]
+        assert simd51[1][i] == ref51[1][i]
+    }
+
+    // An FMA changes the last bit of the sum here, crossing an S16 rounding
+    // threshold. Repeat one four-lane block plus its scalar tail. Exercise
+    // the side and back speaker contributions independently in 7.1.
+    let front = Vec.filled<f64>(5, -0.2219760082296397)
+    let surround = Vec.filled<f64>(5, 0.5116084083144479)
+    let silence = Vec.filled<f64>(5, 0.0)
+    let expected = round_clamp_s16_bits(front[0] + inv_s2 * surround[0])
+    assert expected == 4_581
+    let mixes: Vec<Vec<Vec<f64>>> = [
+        [front.clone(), front.clone(), silence.clone(), surround.clone(), surround.clone()],
+        [front.clone(), front.clone(), silence.clone(), silence.clone(), surround.clone(), surround.clone()],
+        [front.clone(), front.clone(), silence.clone(), silence.clone(), surround.clone(), surround.clone(), silence.clone(), silence.clone()],
+        [front.clone(), front.clone(), silence.clone(), silence.clone(), silence.clone(), silence.clone(), surround.clone(), surround.clone()],
+    ]
+    let layouts: [media.core.ChannelLayout; 4] = [.Surround50, .Surround51Side, .Surround71, .Surround71Wide]
+    for idx in 0..4u64 {
+        let pcm = remix_channels(mixes[idx], layouts[idx], .Stereo, RemixOptions {}, lim)?
+        let bits = from_planar(pcm, .S16, .Little, lim)?
+        for j in 0..10u64 {
+            assert std.bytes.load_u16_le(bits[0], j * 2).to_u32() == expected
+        }
     }
 
     // Fused F32p 5.1 -> F32 stereo and S16 stereo vs reference path (including NaN / clip edge cases).
@@ -357,7 +380,7 @@ test "SIMD downmix and fused F32p conversion match scalar reference" {
         if std.f32.is_nan(b) {
             assert std.f32.is_nan(a)
         } else {
-            assert std.f64.abs(a.to_f64() - b.to_f64()) <= 1.0e-6
+            assert a == b
         }
     }
 

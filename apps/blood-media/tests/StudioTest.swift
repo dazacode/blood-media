@@ -229,7 +229,18 @@ func testMatte() throws {
               bokeh[1][width/2..<width] == src[1][width/2..<width], "matte blur affected the wrong region")
     try run(args + ["short.y4m", "-vf", "depth=mode=heatmap", "unfinished.y4m"], reject:true)
     try check(!fs.fileExists(atPath: path("unfinished.y4m").path), "failed depth left a partial program")
-    print("PASS synchronized depth, matte coverage and timestamp failure")
+    try run(args + ["matte.y4m", "-vf", "depth=model=local.mlpackage", "both.y4m"], reject:true)
+    let absent = try run(["studio","-i","src.y4m","-vf","depth=model=missing.mlmodelc:mode=map",
+                          "absent.y4m"], reject:true)
+    try check(absent.contains("NotFound") && !fs.fileExists(atPath: path("absent.y4m").path),
+              "a missing model silently substituted another mask")
+    try check(!fs.fileExists(atPath: path("both.y4m").path), "two focus sources left a partial clip")
+    try movie("depth-pq.y4m", width, height, "420mpeg2", [Data(src[0])], cicp:"9:16:9")
+    let wrong = try run(["studio", "-i", "depth-pq.y4m", "-vf", "mtldepth=model=missing.mlmodelc",
+                         "misgraded.y4m"], reject:true)
+    try check(wrong.contains("Unsupported") && !fs.fileExists(atPath: path("misgraded.y4m").path),
+              "the model must reject conflicting color tags before loading weights")
+    print("PASS synchronized depth, matte coverage, model selection and timestamp failure")
 }
 
 // Each plane has a flat background and a checkerboard foreground. A
@@ -269,6 +280,78 @@ func testDefocus() throws {
     try effect("mtlperson=radius=12", "vision-portrait.y4m")
     _ = try planes("vision-portrait.y4m")
     print("PASS Metal mask changes, sharp contours, NV12 chroma and Vision foreground blur")
+}
+
+// The optional reference test uses a trusted local copy of Apple's Core ML
+// Depth Anything V2 Small. The sphere changes sides on a perspective grid.
+func testRelativeDepth(_ pathName: String) throws {
+    let model = URL(fileURLWithPath: pathName).standardizedFileURL
+    try check(["mlpackage", "mlmodelc"].contains(model.pathExtension), "unsupported depth model path")
+    let alias = "predict.\(model.pathExtension)"
+    try fs.createSymbolicLink(at: path(alias), withDestinationURL: model)
+    let w = 640, h = 360, n = w * h
+    var source = [Data]()
+    for dx in [-88, 88] {
+        var plane = Data()
+        for j in 0..<h {
+            for i in 0..<w {
+                var y = 134 + Double(j - 80) / 5 + 4 * Double((i / 64 + j / 20) % 2)
+                if j >= 145 {
+                    let z = 155.0 / Double(j - 114)
+                    let x = Double(i - 320) * z / 200
+                    let cell = Int(floor(x * 0.95)) + Int(floor(4.4 * z))
+                    y = 156 + 31 * Double(cell & 1)
+                }
+                let r = hypot(Double(i - 320 - dx + 21) / 116, Double(j - 292) / 12)
+                if r < 1 { y *= 0.4 + r * 0.58 }
+                let a = Double(i - 320 - dx) / 99, b = Double(j - 198) / 99
+                let c = 1 - a*a - b*b
+                if c > 0 { y = 46 + 167 * min(1, max(0, -0.31*a - 0.61*b + 0.71 * sqrt(c))) }
+                plane.append(UInt8(clamping: Int(y.rounded()) + 7 * ((i + j) % 2) - 4))
+            }
+        }
+        plane.append(Data(repeating: 128, count:n/2))
+        source.append(plane)
+    }
+    try movie("room.y4m", w, h, "420mpeg2", source)
+    let focus = "model=\(alias):far=34:near=67"
+    try effect("depth=\(focus):mode=map", "map.y4m", from:"room.y4m")
+    try effect("depth=\(focus):mode=cutout", "key.y4m", from:"room.y4m")
+    try effect("depth=model=\(alias):mode=heatmap", "heat.y4m", from:"room.y4m")
+    try effect("mtldepth=\(focus):radius=14", "inline.y4m", from:"room.y4m")
+    try run(["studio","-i","room.y4m","-depth","map.y4m","-vf","mtldepth=radius=14","replayed.y4m"])
+    // The linked stage must predict on its immediate input, including the flip.
+    let before = "mtlclarity=amount=0.25:flip=true"
+    try effect(before, "mirrored.y4m", from:"room.y4m")
+    try effect("mtldepth=\(focus):radius=14", "split.y4m", from:"mirrored.y4m")
+    try effect("\(before),mtldepth=\(focus):radius=14", "chain.y4m", from:"room.y4m")
+    let header = String(decoding: read("map.y4m").prefix(while: { $0 != 10 }), as: UTF8.self)
+    try check(header.hasSuffix(" Cmono XCOLORRANGE=FULL"),
+              "relative depth must be an ungraded, full-range plane")
+    let maps = try planes("map.y4m", w, h, size:n, count:2)
+    let alpha = try planes("key.y4m", w, h, size:4*n, count:2)
+    let direct = try planes("inline.y4m", w, h, count:2)
+    let replay = try planes("replayed.y4m", w, h, count:2)
+    let heat = try planes("heat.y4m", w, h, size:3*n, count:2)
+    let linked = try planes("chain.y4m", w, h, count:2)
+    let split = try planes("split.y4m", w, h, count:2)
+    for i in 0..<2 {
+        let cx = i == 0 ? 232 : 408
+        try check(maps[i][198*w+cx] > 220 && maps[i][198*w+640-cx] < 90 && maps[i][67*w+90] < 32,
+                  "wrong near/far direction, orientation or stale prediction")
+        try check(heat[i][n..<2*n].contains(where: { $0 != 128 }), "heatmap did not acquire color")
+        try check(direct[i] != Array(source[i]) && direct[i][198*w+cx] == source[i][198*w+cx],
+                  "inferred background blur bypassed or blurred the foreground")
+        // Different compute devices can round the same prediction differently.
+        for (predicted, saved) in [(alpha[i].suffix(n), maps[i][...]), (direct[i][...], replay[i][...]),
+                                   (linked[i][...], split[i][...])] {
+            let total = zip(predicted,saved).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
+            try check(total < saved.count, "mean difference exceeded one code per sample")
+        }
+    }
+    try run(["studio", "-i", "room.y4m", "-depth", "map.y4m", "-vf",
+             "depth=model=\(alias):mode=map", "two-sources.y4m"], reject:true)
+    print("PASS monocular focus tracks the near object, drives cutout and heatmap and replays through Metal")
 }
 
 func testScaleAndHdr() throws {
@@ -704,6 +787,10 @@ func suite() throws {
     try testProgram()
     try testPipes()
     try testMatte()
+    if let pos = CommandLine.arguments.firstIndex(of: "--depth-model") {
+        try check(pos + 1 < CommandLine.arguments.count, "supply the local model path")
+        try testRelativeDepth(CommandLine.arguments[pos+1])
+    }
     if hardware {
         try testDefocus()
         try testScaleAndHdr()

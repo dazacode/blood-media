@@ -10,10 +10,11 @@
 #import "Camera.h"
 #import "Luma.h"
 #import "CameraInput.h"
+#import "Depth.h"
 
-enum { Temporal = 1, Upscale, Rotate, People, Subject, Histogram, Flow, Curves, HdrToSdr, Detail, Convolve, Grain, Edge, SdrToHdr, DepthBlur, PersonBlur, MetalTemporal };
+enum { Temporal = 1, Upscale, Rotate, People, Subject, Histogram, Flow, Curves, HdrToSdr, Detail, Convolve, Grain, Edge, SdrToHdr, DepthBlur, PersonBlur, MetalTemporal, RelativeDepth };
 enum { MAX_EFFECTS = 32 };
-static bool analyzes(uint32_t kind) { return kind >= People && kind <= Flow; }
+static bool analyzes(uint32_t kind) { return (kind >= People && kind <= Flow) || kind == RelativeDepth; }
 static const OSType p010 = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
 static const OSType nv12 = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 
@@ -104,6 +105,8 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
     VNRequest *request;
     CIContext *context;
     BMLuma *detail;
+    BMDepth *estimate;
+    NSMutableData *focus;
     CIFilter<CIColorCurves> *grade API_AVAILABLE(macos(10.15));
     id<MTLCommandQueue> commands;
     id<MTLTexture> scopeImage;
@@ -237,6 +240,7 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
             }
 #endif
             return NO;
+        case RelativeDepth: return YES; // The host supplies the model after opening the session.
         case DepthBlur:
         case PersonBlur:
             detail = [[BMLuma alloc] initDefocus:amount];
@@ -345,6 +349,11 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
     return NO;
 }
 - (BOOL)process {
+    if (kind == DepthBlur && estimate) {
+        set709(input);
+        if (![estimate predict:input into:focus.mutableBytes] ||
+            ![detail setMask:focus.bytes width:width height:height stride:width]) return NO;
+    }
     if (kind == PersonBlur && ![self analyze:NULL count:0]) return NO;
     if (kind == DepthBlur || kind == PersonBlur) return [detail apply:input to:output];
     if (kind == MetalTemporal || kind == Detail || kind == Convolve || kind == Grain || kind == Edge || kind == SdrToHdr) return [detail apply:input to:output];
@@ -420,6 +429,10 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
 
 - (BOOL)analyze:(uint8_t *)bytes count:(size_t)count {
     if (!input || (!bytes && kind != PersonBlur)) return NO;
+    if (kind == RelativeDepth) {
+        set709(input);
+        return count == (size_t)width * height && [estimate predict:input into:bytes];
+    }
     if (kind == Flow && count == ((width + 15) / 16) * ((height + 15) / 16) * 4) {
         if (@available(macOS 11.0, *)) {
             if (tick == 0) {
@@ -702,7 +715,7 @@ static BMediaEffect *lookupEffect(uint64_t id) {
 
 uint64_t bmedia_studio_open(uint32_t kind, uint32_t width, uint32_t height, uint32_t amount) {
     @autoreleasepool {
-        if (kind < Temporal || kind > MetalTemporal || !width || !height || ((width | height) & 1) || width > 8192 || height > 8192 ||
+        if (kind < Temporal || kind > RelativeDepth || !width || !height || ((width | height) & 1) || width > 8192 || height > 8192 ||
             (uint64_t)width * height > 33554432) return 0;
         BMediaEffect *s = [BMediaEffect new];
         s->width = width;
@@ -733,6 +746,24 @@ void bmedia_studio_close(uint64_t id) {
     }
 }
 
+// The model is a local CLI option. Never reinterpret an embedded URI in a
+// frame or container as a path. Each instance loads its model just once.
+uint32_t bmedia_studio_model(uint64_t id, const uint8_t *path, size_t n, uint32_t far, uint32_t near) {
+    @autoreleasepool {
+        BMediaEffect *s = lookupEffect(id);
+        if (!s || (s->kind != RelativeDepth && s->kind != DepthBlur) ||
+            !path || !n || n > 4096 || memchr(path, 0, n)) return 0;
+        NSString *file = [[NSString alloc] initWithBytes:path length:n encoding:NSUTF8StringEncoding];
+        @synchronized(s) {
+            if (!file || s->estimate) return 0;
+            s->estimate = [[BMDepth alloc] initWithPath:file width:s->width height:s->height far:far near:near];
+            if (!s->estimate) return 0;
+            if (s->kind == DepthBlur) s->focus = [NSMutableData dataWithLength:(size_t)s->width * s->height];
+            return s->kind == RelativeDepth || s->focus != nil;
+        }
+    }
+}
+
 // Consume one synchronized foreground map. The Metal texture holds a copy
 // and is invalidated on dispatch so an unmatched tick cannot reuse a matte.
 uint32_t bmedia_studio_mask(uint64_t id, const uint8_t *bytes, size_t n) {
@@ -740,7 +771,7 @@ uint32_t bmedia_studio_mask(uint64_t id, const uint8_t *bytes, size_t n) {
         BMediaEffect *s = lookupEffect(id);
         if (!s || s->kind != DepthBlur || !bytes || n != (size_t)s->width * s->height) return 0;
         @synchronized(s) {
-            return [s->detail setMask:bytes width:s->width height:s->height stride:s->width];
+            return !s->estimate && [s->detail setMask:bytes width:s->width height:s->height stride:s->width];
         }
     }
 }

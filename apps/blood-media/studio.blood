@@ -11,6 +11,7 @@ priv extern service Studio {
     fn copy(id: u64, mut y: [u8], mut u: [u8], mut v: [u8]) -> u32 = "bmedia_studio_copy"
     fn close(id: u64) = "bmedia_studio_close"
     fn scope_rect(id: u64, x: u32, y: u32, w: u32, h: u32) -> u32 = "bmedia_studio_region"
+    fn model(id: u64, path: [u8], far: u32, near: u32) -> u32 = "bmedia_studio_model"
     fn mask(id: u64, data: [u8]) -> u32 = "bmedia_studio_mask"
     fn grain(id: u64, table: [i16], limited: u32) -> u32 = "bmedia_studio_grain"
     fn taps(id: u64, values: [i16]) -> u32 = "bmedia_studio_taps"
@@ -56,7 +57,7 @@ priv fn studio_render(
         frame.side_data = media.filter.apply_side_data_rule(frame.side_data, .TransformColorSpace, limits)?
         frame.color = media.core.ColorDescriptor.bt709()
     }
-    if node.kind is .SdrToHdr | .Curves | .Histogram {
+    if (node.kind is .SdrToHdr | .Curves | .Histogram) || !node.model_path.is_empty() {
         let sdr = media.core.ColorDescriptor.bt709()
         if !studio_color_matches(frame.color, sdr) { fail .Unsupported }
         if node.kind == .Curves {
@@ -84,8 +85,15 @@ priv fn studio_render(
     media.core.check_byte_limit(bytes, limits.max_frame_bytes)?
     media.core.check_byte_limit(bytes, limits.max_output_bytes)?
     if node.id == 0 {
+        if !node.model_path.is_empty() {
+            let exists = try { std.sys.Fs.exists(node.model_path)? } catch { e => fail media.io.fs.map_io_error(e) }
+            if !exists { fail .NotFound }
+        }
         node.id = Studio.open(studio_effect_id(node.kind)?, frame.width, frame.height, node.amount)
         if node.id == 0 { fail .Unsupported }
+        if !node.model_path.is_empty() {
+            if Studio.model(node.id, std.bytes.of_str(node.model_path), node.far, node.near) == 0 { fail .Unsupported }
+        }
         if node.kind == .Convolve && Studio.taps(node.id, node.taps) == 0 { fail .Unsupported }
         if node.kind == .Histogram {
             let roi = node.roi.resolve(frame)?
@@ -95,7 +103,7 @@ priv fn studio_render(
         node.height = frame.height
     }
     if node.width != frame.width || node.height != frame.height { fail .InvalidArgument }
-    if node.kind == .DepthBlur {
+    if node.kind == .DepthBlur && studio_needs_matte(node) {
         if mask.len() != pixels || Studio.mask(node.id, mask) == 0 { fail .Unsupported }
     }
     if node.kind == .Grain {
@@ -122,8 +130,8 @@ priv fn studio_render(
     } else if Studio.submit(node.id, frame.planes[0], frame.planes[1], frame.planes[2], frame.strides) == 0 {
         fail .Unsupported
     }
-    if node.kind is .People | .Subject | .Histogram | .Flow {
-        let count: u64 = if node.kind == .People { pixels } else if node.kind == .Subject { 8 }
+    if node.kind is .People | .RelativeDepth | .Subject | .Histogram | .Flow {
+        let count: u64 = if node.kind is .People | .RelativeDepth { pixels } else if node.kind == .Subject { 8 }
             else if node.kind == .Flow { (frame.width.to_u64() + 15) / 16 * ((frame.height.to_u64() + 15) / 16) * 4 }
             else { 1536 }
         media.core.check_byte_limit(count, limits.max_frame_bytes)?
@@ -153,7 +161,17 @@ priv fn studio_render(
             node.denoiser = .Some(move state)
             return move out
         }
-        if node.kind == .People {
+        if node.map_only {
+            // The output is a data plane with the source geometry and clock.
+            // RGB and HDR descriptions no longer apply to focus confidence.
+            frame.format = .Gray8
+            frame.planes = [move data]
+            frame.strides = [frame.width.to_u64()]
+            frame.side_data = media.filter.apply_side_data_rule(frame.side_data, .TransformColorSpace, limits)?
+            frame.color = media.core.ColorDescriptor { range: .Full }
+            return move frame
+        }
+        if node.kind is .People | .RelativeDepth {
             return studio_mask(frame, data, node.portrait, limits)?
         }
         if node.kind == .Subject {
@@ -194,7 +212,7 @@ priv fn studio_tick(
         let name = nodes[i].context.filter_name
         if name == "null" { continue }
         let mask: Vec<u8> = []
-        if nodes[i].kind is .Depth | .DepthBlur {
+        if studio_needs_matte(nodes[i]) {
             let .Some(map) = std.mem.replace(mut depth, .None) else { fail .InvalidArgument }
             mask = studio_matte(map, frame, limits)?
             if nodes[i].kind == .Depth {
@@ -259,7 +277,7 @@ priv fn studio_video(spec: str, interval: u64, prefix: str, limits: media.core.L
     defer studio_close(nodes)
     let depth = Standby.format()
     let consumers = 0u64
-    for node in nodes { if node.kind is .Depth | .DepthBlur { consumers += 1 } }
+    for node in nodes { if studio_needs_matte(node) { consumers += 1 } }
     if consumers != (if depth.is_some() { 1u64 } else { 0u64 }) { fail .InvalidArgument }
     let snaps = Snapshots { interval, prefix: prefix.clone() }
     defer studio_close_snapshots(snaps)
@@ -395,6 +413,8 @@ priv fn studio_cli(args: [str]) -> u8 needs { std.sys.Fs, Studio, Native, std.sy
         std.sys.Stdio.eprintln("  Write shot-0.jpg, shot-30.jpg, ... through two hardware JPEG sessions")
         std.sys.Stdio.eprintln("blood-media studio -i camera.y4m -depth mask.y4m -vf 'depth=mode=blur:radius=12' out.y4m")
         std.sys.Stdio.eprintln("  mtldepth=radius=12 and mtlperson=radius=12 keep foreground-aware blur on Metal")
+        std.sys.Stdio.eprintln("blood-media studio -i camera.y4m -vf 'depth=model=local.mlpackage:mode=map' focus.y4m")
+        std.sys.Stdio.eprintln("  With a Core ML inverse-depth model use depth or mtldepth without -depth. Set far=35:near=65.")
         studio_program_help()
         std.sys.Stdio.eprintln("blood-media studio -i input.wav -af 'voiceisolation=mix=100:hq=true,broadcast=presence=3:deess=6' out.wav")
         std.sys.Stdio.eprintln("  Signed 16-bit PCM WAV, mono or stereo. Processor support depends on the device and OS.")

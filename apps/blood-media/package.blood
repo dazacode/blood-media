@@ -27,7 +27,7 @@ Package {
             c_flags: ["-fobjc-arc"]
             frameworks: ["VideoToolbox", "CoreVideo", "CoreMedia", "CoreFoundation",
                 "AudioToolbox", "Accelerate", "Foundation", "Vision", "CoreImage", "CoreGraphics",
-                "Metal", "MetalPerformanceShaders", "IOSurface"]
+                "Metal", "MetalPerformanceShaders", "IOSurface", "CoreML"]
         }
     }
 }

@@ -49,7 +49,7 @@ pixel format and dimensions. A native request can return `Unsupported`.
 | Convolution and texture | `fir15x9`, `filmgrain` | `mtlfir15x9`, `mtlfilmgrain=strength=43:seed=59` |
 | Expand and compress dynamic range | `autohdr`, `tonemap` | `mtlautohdr=transfer=hlg:peak=1000:white=203`, `citonemap=transfer=pq:peak=1000` |
 | Live RGB curves | `lut1d` with between-tick edits | `cigrade=file=look.cube:reload=true` |
-| Portrait blur, key and heatmap | `portrait=source=green:mode=blur:radius=12` or `source=alpha` | `person=mode=cutout` or `depth=mode=heatmap` |
+| Portrait blur, key and heatmap | `portrait=source=green:mode=blur:radius=12` or `source=alpha` | `person=mode=cutout`, `depth=mode=heatmap` or [`mtldepth=model=local.mlpackage`](#estimate-focus-from-one-camera) |
 | Track and reframe | `autoframe=size=90x160` | `saliency=size=90x160` |
 | Enlarge and reorient | `edgescale=1280:720`, `orient=transpose` | `mtledgescale=percent=200`, `vtupscale=percent=150`, `vtrotate=90` |
 | Scopes and program routing | `colorscope`, `autoswitch` | `cihistogram`. Pipe into `-live` for switching |
@@ -127,6 +127,49 @@ also supports cutouts and heatmaps. It uses 16 background-weighted
 samples in blur mode. `cutout` writes `444alpha`
 and `heatmap` writes `444`. Portable `portrait` can generate a soft matte
 from green dominance or a source alpha channel.
+
+### Estimate focus from one camera
+
+For a single video feed, point `depth` or `mtldepth` at a trusted local Core ML
+model. The [Apple conversion of Depth Anything V2 Small](https://huggingface.co/apple/coreml-depth-anything-v2-small)
+can focus on objects as well as people. Place the complete
+[`DepthAnythingV2SmallF16.mlpackage` directory](https://huggingface.co/apple/coreml-depth-anything-v2-small/tree/cfef6f6f2a70783dedc0bfae40cecbc2052285d3/DepthAnythingV2SmallF16.mlpackage)
+in your working directory. The program never fetches weights. Core ML
+[compiles the package](https://developer.apple.com/documentation/coreml/mlmodel/compilemodel(at:))
+once when the stage opens. For frequent restarts, pass an existing
+`.mlmodelc` directory instead. Use one model per chain.
+
+```sh
+M=DepthAnythingV2SmallF16.mlpackage
+"$B" studio -i camera.y4m -vf "mtldepth=model=${M}:far=34:near=67:radius=14" lens.y4m
+"$B" studio -i camera.y4m -vf "depth=model=${M}:mode=heatmap" heat.y4m
+"$B" studio -i camera.y4m -vf "depth=model=${M}:far=34:near=67:mode=map" focus.y4m
+"$B" studio -i camera.y4m -depth focus.y4m -vf 'mtldepth=radius=14' replay.y4m
+```
+
+Use limited-range BT.709 8-bit 4:2:0 video. The host scales the frame to
+the model's `image` input (BGRA) and scales its `depth` output (one channel
+of half or single precision floats) back to the frame size. Each feature is
+limited to 2048 pixels per axis. Larger predictions represent closer objects.
+Each frame maps its lowest prediction to 0% and its highest to 100%. The
+focus mask rises linearly from 0 at `far` to 255 at `near`. The defaults
+are 0 and 100. Keep `0 <= far < near <= 100`. The same ramp drives
+`depth=mode=cutout` and `depth=mode=blur` when a model is set.
+
+Use `mode=map` as the last stage to save full-range monochrome Y4M for reuse
+with `-depth`. Choose one focus source for the effect. Flat or nonfinite
+predictions fail the operation. Focus can shift as the range in the scene
+changes. The values describe relative proximity in each frame and carry
+no physical units or temporal smoothing.
+
+To check the reference model offline, set `M` as above and run this from
+the repository root after building the CLI. The test moves a sphere across
+a tiled floor, checks focus direction and alpha, and compares direct Metal
+blur against playback of the saved map.
+
+```sh
+make -C apps/blood-media/tests depth MODEL="$PWD/$M"
+```
 
 ### Detail, orientation and grading
 
@@ -299,6 +342,7 @@ Apple SDK. The host checks availability at build time and at runtime.
 | Capability | Requirement |
 |---|---|
 | Vision optical flow and foreground segmentation | macOS 11 and 12 respectively |
+| Monocular focus | Core ML and a compatible local inverse-depth model |
 | VideoToolbox rotation and Audio Unit sound isolation | macOS 13 or later |
 | Core Image headroom mapping and high-quality isolation | macOS 15 or later |
 | VideoToolbox temporal denoise and low-latency super-resolution | macOS 26 SDK and runtime with a supported device and configuration |

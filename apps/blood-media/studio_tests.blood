@@ -58,6 +58,39 @@ test "studio voice chain validates mix, ordering and unsupported effects" {
     }
 }
 
+test "a depth stage uses one explicit focus source and a bounded foreground ramp" {
+    let limits = media.core.Limits.default()
+    let ext = studio_nodes("depth=mode=cutout,mtldepth=model=close.mlmodelc:radius=9:far=29:near=61", limits)?
+    assert studio_needs_matte(ext[0]) && !studio_needs_matte(ext[1])
+    assert ext[1].kind == .DepthBlur && ext[1].amount == 9
+    assert ext[1].far == 29 && ext[1].near == 61
+    let map = studio_nodes("depth=model=local.mlpackage:mode=map", limits)?
+    assert map[0].map_only && map[0].kind == .RelativeDepth && !studio_needs_matte(map[0])
+    assert map[0].far == 0 && map[0].near == 100 && studio_effect_id(map[0].kind)? == 18
+    let chain = studio_nodes("mtltemporaldenoise,mtldepth=model=close.mlmodelc,mtlclarity", limits)?
+    assert studio_can_link(chain[1].kind) && chain[1].model_path == "close.mlmodelc"
+    let spec = "depth=model=local.mlpackage"
+    for i in 0..spec.len() {
+        if i == 5 { continue }
+        assert (try studio_nodes(spec[0..i], limits)).is_err()
+    }
+    for bad in [
+        "depth=near=33", "depth=model=", "depth=model=a.mlpackage:model=b.mlmodelc"
+        "depth=model=local.mlpackage:far=100", "depth=model=local.mlpackage:near=101"
+        "depth=model=local.mlpackage:far=72:near=71", "depth=model=local.mlpackage:far=45:near=45"
+        "mtldepth=model=wrong.mlmodel", "mtldepth=model=f.mlpackage:mode=map"
+        "depth=model=a.mlpackage:mode=map:radius=3", "depth=model=a.mlmodelc:mode=map,null"
+        "depth=model=a.mlmodelc:mode=heatmap:mode=cutout", "person=model=local.mlpackage"
+        "mtldepth=model=a.mlpackage,depth=model=b.mlmodelc"
+        "depth=model=a.mlpackage:near=10:near=20", "depth=model=a.mlpackage:radius=4:radius=5"
+        "depth=model=a.mlpackage:far=18446744073709551615", "depth=mode=map"
+    ] {
+        assert (try studio_nodes(bad, limits)).is_err()
+    }
+    let tight = media.core.Limits { max_probe_bytes: 1, ..limits }
+    assert (try studio_nodes(spec, tight)).is_err()
+}
+
 test "a synchronized focus map respects stride, polarity and the primary clock" {
     let limits = media.core.Limits.default()
     let src = studio_small_frame()

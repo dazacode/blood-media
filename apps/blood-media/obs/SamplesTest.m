@@ -38,9 +38,38 @@ static void video(bool pq, uint32_t width, uint32_t height) {
     assert(tf && CFEqual(tf, pq ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ :
                                   kCVImageBufferTransferFunction_ITU_R_709_2));
     CFRelease(tf);
+    CFTypeRef primaries = CVBufferCopyAttachment(pb, kCVImageBufferColorPrimariesKey, NULL);
+    CFTypeRef matrix = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, NULL);
+    assert(primaries && CFEqual(primaries, pq ? kCVImageBufferColorPrimaries_ITU_R_2020 :
+                                                kCVImageBufferColorPrimaries_ITU_R_709_2));
+    assert(matrix && CFEqual(matrix, pq ? kCVImageBufferYCbCrMatrix_ITU_R_2020 :
+                                         kCVImageBufferYCbCrMatrix_ITU_R_709_2));
+    CFRelease(primaries);
+    CFRelease(matrix);
     BMRelease(&s);
     assert(CMSampleBufferIsValid(sample));
     CFRelease(sample);
+}
+
+// Simulate a stalled receiver without invoking a display or network API.
+// Hold the entire pool, return a single lease, then resume at the new PTS.
+static void stall(void) {
+    BMSamples s = {0};
+    assert(BMPrepare(&s, 32, 18, 60, 1, false));
+    uint8_t y[32 * 18] = {0}, uv[32 * 9] = {0};
+    CMSampleBufferRef held[8];
+    for (size_t i = 0; i < 8; i++) {
+        held[i] = BMVideo(&s, y, 32, uv, 32, i * 16666667);
+        assert(held[i] && CMSampleBufferIsValid(held[i]));
+    }
+    assert(!BMVideo(&s, y, 32, uv, 32, 8 * 16666667));
+    CFRelease(held[0]);
+    uint64_t resume = 9 * 16666667;
+    held[0] = BMVideo(&s, y, 32, uv, 32, resume);
+    assert(held[0] && CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(held[0]),
+                                      CMTimeMake(resume, NSEC_PER_SEC)) == 0);
+    BMRelease(&s);
+    for (size_t i = 0; i < 8; i++) CFRelease(held[i]);
 }
 
 int main(void) {
@@ -50,6 +79,7 @@ int main(void) {
         assert(!BMPrepare(&s, 3840, 2160, 61, 1, true));
         assert(!BMPrepare(&s, 4095, 2160, 60, 1, false));
         assert(!BMPrepare(&s, 3840, 2160, 60, 0, true));
+        stall();
         video(false, 320, 180);
         video(true, 3840, 2160);
         assert(BMPrepare(&s, 160, 90, 30, 1, false));
@@ -67,6 +97,6 @@ int main(void) {
         CFRelease(a);
         BMRelease(&s);
         BMRelease(&s);
-        puts("OBS sample tests passed for SDR, 2160p59.94 PQ, timing, plane copies and stereo PCM");
+        puts("OBS sample tests passed for SDR, 2160p59.94 PQ, bounded stalls, timing, plane copies and stereo PCM");
     }
 }

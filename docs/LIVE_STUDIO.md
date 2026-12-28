@@ -55,7 +55,7 @@ pixel format and dimensions. A native request can return `Unsupported`.
 | Scopes and program routing | `colorscope`, `autoswitch` | `cihistogram`. Pipe into `-live` for switching |
 | Camera buffers | `TemporalState`, `apply_clarity`, `run_capture` | `BMediaCamera` for direct bi-planar capture |
 | Shake correction | `stabilize=zoom=1.25:smoothing=0.92:search=12` | `visionstab` with the same parameters |
-| Speech isolation | `voiceisolation` spectral suppression | `-af voiceisolation=mix=100:hq=true` |
+| Speech isolation | `speechgate` spectral suppression | `-af voiceisolation=mix=100:hq=true` |
 | Speech EQ and dynamics | `broadcast=presence=3:deess=6` | `-af broadcast` with a BNNS activation on supported Macs |
 
 ### Scopes and switching
@@ -151,7 +151,15 @@ from green dominance or a source alpha channel.
 "$B" studio -i camera.y4m -vf 'null' -snapshots 30 shot
 ```
 
-The WAV chain accepts mono or stereo signed 16-bit PCM. Use either effect
+For a portable isolation pass use the spectral floor estimator in
+`speechgate`. For example, with 16-bit PCM input, this keeps the original
+channel layout and applies an 80 percent wet mix.
+
+```sh
+"$B" convert -i mic.wav -af 'speechgate=suppress=12:mix=0.8' -c:a pcm_s16le portable.wav
+```
+
+The macOS WAV chain accepts mono or stereo signed 16-bit PCM. Use either effect
 alone or put isolation first. The host creates a sound isolation Audio Unit
 per channel and compensates for the reported delay. `broadcast` processes
 512-point overlapping windows, links the channels and flushes the last

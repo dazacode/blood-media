@@ -57,9 +57,11 @@ jobs:
             -o "build/libblood_media.${ext}"
           blood build media.cabi --emit staticlib -o build/libblood_media.a
 
-      - name: Test delayed program routing and synchronized depth without capture hardware
+      - name: Check studio routing, matte timing and offline OBS samples on macOS
         if: runner.os == 'macOS'
-        run: make -C apps/blood-media/tests test
+        run: |
+          make -C apps/blood-media/tests test
+          make -C apps/blood-media/obs test
 
       - name: Check VideoToolbox on the standard macOS CLI
         if: runner.os == 'macOS'

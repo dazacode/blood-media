@@ -246,6 +246,22 @@ test "Ogg Opus decodes the same buffered, streamed, and threaded, with the end-o
     while decoded.read_packet()? is .Some(p) { bytes += p.data.len() }
     let pre_skip = std.bytes.load_u16_le(src.info().streams[0].extradata, 10).to_u64()
     assert bytes == (last * 960 - 480 - pre_skip) * 4
+    // RMS must consume the same presented samples, including a partial
+    // penultimate packet and a completely discarded last packet.
+    let opts = RmsLoudnessOptions { window_ms: 20, limits: lim.clone() }
+    let buffered = open_format_bytes_as(.Ogg, ogg, media.container.DemuxOptions { limits: lim.clone() })?
+    let levels = extract_rms_loudness_demuxer(mut buffered, opts.clone())?
+    let streamed = provide { media.io.Source.Memory(ogg.clone()) } {
+        stream_extract_rms_loudness(.Some(.Ogg), opts)?
+    }
+    assert levels.windows.len() == streamed.windows.len()
+    let measured: u64 = 0
+    for i in 0..levels.windows.len() {
+        assert levels.windows[i].sample_count == streamed.windows[i].sample_count
+        assert levels.windows[i].rms_db == streamed.windows[i].rms_db
+        measured += levels.windows[i].sample_count.to_u64()
+    }
+    assert measured == bytes / 4
     let seeked = provide { std.tasks.PoolTasks } { pt_ogg_paths_agree(ogg, .Some(333_000), lim)? }
     assert seeked.len() + 15_984 * 4 == whole.len()
 }

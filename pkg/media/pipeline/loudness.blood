@@ -507,7 +507,8 @@ pub fn extract_rms_loudness_pcm(
 /// audio PES payloads (common in MPEG-TS where one PES packet carries 4-6 MP2 frames).
 priv fn rms_decode_audio_packet(
     mut dec: AnyAudioDecoder,
-    codec: media.core.CodecId,
+    stream: media.core.StreamInfo,
+    format: media.core.ContainerId,
     pkt: media.core.Packet,
     mut acc: RmsAccumulator,
     lim: media.core.Limits,
@@ -515,7 +516,7 @@ priv fn rms_decode_audio_packet(
     if pkt.corrupt { fail .Malformed }
     media.core.check_byte_limit(pkt.data.len(), lim.max_packet_bytes)?
     let pkt_pts = rms_timing_seconds(pkt.timing)
-    if codec is .Mp1 | .Mp2 | .Mp3 {
+    if stream.codec is .Mp1 | .Mp2 | .Mp3 {
         let data = pkt.data.view_of()
         let n = data.len()
         let off: u64 = 0
@@ -548,6 +549,11 @@ priv fn rms_decode_audio_packet(
         return
     }
     let frames = dec.decode_packet(pkt)?
+    // The Opus decoder removes pre-skip. Only the Ogg granule tells us how
+    // much of this packet's tail belongs on the presentation timeline.
+    if format is .Ogg && stream.codec is .Opus && frames.len() == 1 {
+        tc_trim_ogg_eos_frame(mut frames[0], pkt, stream)
+    }
     for af in move frames {
         rms_acc_feed_frame(mut acc, af, pkt_pts, lim)?
     }
@@ -580,7 +586,7 @@ pub fn extract_rms_loudness_demuxer<D: media.container.Demuxer>(
         if pkt.stream_index != target.index {
             continue
         }
-        rms_decode_audio_packet(mut dec, target.codec, pkt, mut acc, lim)?
+        rms_decode_audio_packet(mut dec, target, info.format, pkt, mut acc, lim)?
     }
     let flushed = dec.flush()?
     for af in move flushed {
@@ -620,7 +626,7 @@ priv fn pstm_extract_rms_as(
         if pkt.stream_index != target.index {
             continue
         }
-        rms_decode_audio_packet(mut dec, target.codec, pkt, mut acc, lim)?
+        rms_decode_audio_packet(mut dec, target, info.format, pkt, mut acc, lim)?
     }
     let flushed = dec.flush()?
     for af in move flushed {

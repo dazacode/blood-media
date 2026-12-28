@@ -9,7 +9,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 typedef struct {
     uint32_t width, height;
-    OSType pixelFormat; // 420v (zero defaults to 420v), 420f, x420, or xf20
+    // Bi-planar 420/422/444 at 8 or 10 bits, either range, or 422/444 at
+    // 16 bits in video range. Zero defaults to 8-bit video-range 420v.
+    OSType pixelFormat;
     // Temporal filtering requires macOS 26 and a supported VideoToolbox configuration.
     BOOL denoise;
     uint8_t strength;    // 0 ... 100
@@ -22,7 +24,7 @@ typedef struct {
 /// keep it longer. NULL signals that an accepted frame could not be rendered.
 typedef void (^BMediaCameraCompletion)(CVPixelBufferRef _Nullable result, CMTime pts);
 
-/// A serial, bounded stream of IOSurface-backed NV12 or P010 buffers.
+/// A serial, bounded stream of IOSurface-backed bi-planar YUV buffers.
 /// Use a separate instance for each source. All accepted completions run in
 /// submission order on a private queue. No BGRA conversion or camera I/O.
 @interface BMediaCamera : NSObject

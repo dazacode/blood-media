@@ -44,6 +44,21 @@ test "live YUV padded stride and interleaved UV remain paired during peaking and
     assert out.side_data[0].kind == .Cea708 && out.timing == f.timing
 }
 
+test "camera mirror without gain preserves headroom and footroom and reverses chroma pairs" {
+    let limits = media.core.Limits.strict()
+    let f = live_gray(4, 2, 0, 0)
+    f.format = .Nv12
+    f.color = media.core.ColorDescriptor.bt709()
+    f.planes = [[0, 15, 236, 255, 253, 222, 100, 1], [90, 80, 30, 200]]
+    f.strides = [4, 4]
+    let passthrough = apply_clarity(f, ClarityOptions { amount: 0.0 }, limits)?
+    assert passthrough.planes == f.planes
+    let reflected = apply_clarity(f, ClarityOptions { flip: true, amount: 0.0 }, limits)?
+    assert reflected.planes[0] == [255u8, 236, 15, 0, 1, 100, 222, 253]
+    assert reflected.planes[1] == [30u8, 200, 90, 80]
+    assert reflected.side_data[0].data == [7, 8] && reflected.timing == f.timing
+}
+
 test "live FIR checks all prefixes before accepting a 15 by 9 identity kernel" {
     let lim = media.core.Limits.strict()
     let taps: Vec<i16> = Vec.filled(135, 0)

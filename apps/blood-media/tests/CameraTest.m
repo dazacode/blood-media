@@ -1,4 +1,4 @@
-// Synthetic 420v camera buffers only. No device, OBS process or files required.
+// Synthetic bi-planar camera buffers only. No device, OBS process or files required.
 #import "../native/Camera.h"
 #include <assert.h>
 
@@ -94,30 +94,32 @@ static void testBoundedDetail(void) {
     }
 }
 
-// Include code values without an 8-bit representation and the very ends of
-// the full-range signal. Compare both components of every mirrored UV pair.
-static uint16_t pattern(BOOL ten, BOOL full, int p, int x, int y) {
-    int bottom = full ? 0 : (ten ? 64 : 16);
-    int top = full ? (ten ? 1023 : 255) : (ten ? 940 : 235);
-    int num = x + y * 34;
-    int value = p ? 91 + (num * 7) % 139 : num == 0 ? bottom : num == 1 ? top : bottom + num % (top - bottom + 1);
-    return ten ? (uint16_t)(value << 6) : (uint16_t)value;
+// Include headroom, footroom and codes without an 8-bit representation.
+// A flip alone must preserve all codes and keep UV pairs in component order.
+static uint16_t pattern(int depth, BOOL peak, int p, int x, int y) {
+    int index = x + y * 71;
+    int max = (1 << depth) - 1;
+    int value = !p && peak ? (x & 1) * max : index == 0 ? 0 : index == 1 ? max : (index * 317 + 23) & max;
+    return (uint16_t)(depth == 10 ? value << 6 : value);
 }
 
-static void testFormat(OSType format, BOOL ten, BOOL full) {
-    BMediaCameraOptions options = {.width=34, .height=18, .flip=YES, .pixelFormat=format};
+static void testFormat(OSType format, int depth, BOOL full, BOOL peak) {
+    BMediaCameraOptions options = {.width=34, .height=18, .flip=YES, .peak=peak, .pixelFormat=format};
     BMediaCamera *stream = [[BMediaCamera alloc] initWithOptions:options];
     assert(stream);
     CVPixelBufferRef frame = NULL;
     NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey:@{}, (id)kCVPixelBufferMetalCompatibilityKey:@YES};
     assert(!CVPixelBufferCreate(NULL, 34, 18, format, (__bridge CFDictionaryRef)attrs, &frame));
+    assert(CVPixelBufferGetPlaneCount(frame) == 2);
     assert(!CVPixelBufferLockBaseAddress(frame, 0));
     for (int plane = 0; plane < 2; ++plane) {
         uint8_t *ptr = CVPixelBufferGetBaseAddressOfPlane(frame, plane);
-        for (int y = 0; y < (plane ? 9 : 18); ++y) {
-            for (int x = 0; x < 34; ++x) {
-                uint16_t v = pattern(ten, full, plane, x, y);
-                if (ten) ((uint16_t *)ptr)[x] = v;
+        int columns = (int)CVPixelBufferGetWidthOfPlane(frame, plane) * (plane ? 2 : 1);
+        int rows = (int)CVPixelBufferGetHeightOfPlane(frame, plane);
+        for (int y = 0; y < rows; ++y) {
+            for (int x = 0; x < columns; ++x) {
+                uint16_t v = pattern(depth, peak, plane, x, y);
+                if (depth > 8) ((uint16_t *)ptr)[x] = v;
                 else ptr[x] = (uint8_t)v;
             }
             ptr += CVPixelBufferGetBytesPerRowOfPlane(frame, plane);
@@ -130,14 +132,22 @@ static void testFormat(OSType format, BOOL ten, BOOL full) {
         assert(!CVPixelBufferLockBaseAddress(out, kCVPixelBufferLock_ReadOnly));
         for (int plane = 0; plane < 2; ++plane) {
             const uint8_t *ptr = CVPixelBufferGetBaseAddressOfPlane(out, plane);
-            for (int y = 0; y < (plane ? 9 : 18); ++y) {
-                for (int x = 0; x < 34; ++x) {
-                    int ix = plane ? ((16 - x/2) * 2 + x % 2) : 33 - x;
-                    uint16_t v = ten ? ((const uint16_t *)ptr)[x] : ptr[x];
-                    if (v != pattern(ten, full, plane, ix, y))
-                        fprintf(stderr, "format=%x plane=%d (%d,%d) got %u, expected %u\n", format, plane, x, y,
-                                v, pattern(ten, full, plane, ix, y));
-                    assert(v == pattern(ten, full, plane, ix, y));
+            int columns = (int)CVPixelBufferGetWidthOfPlane(out, plane) * (plane ? 2 : 1);
+            int rows = (int)CVPixelBufferGetHeightOfPlane(out, plane);
+            for (int y = 0; y < rows; ++y) {
+                for (int x = 0; x < columns; ++x) {
+                    int ix = plane ? columns - 2 - (x & ~1) + x % 2 : columns - 1 - x;
+                    uint16_t expected = pattern(depth, peak, plane, ix, y);
+                    if (!plane && peak) {
+                        // Alternating extrema have opposite-sign Laplacians.
+                        int low = full ? 0 : 16 << (depth - 8);
+                        int high = full ? (1 << depth) - 1 : 235 << (depth - 8);
+                        expected = (uint16_t)(((ix & 1) ? low : high) << (depth == 10 ? 6 : 0));
+                    }
+                    uint16_t v = depth > 8 ? ((const uint16_t *)ptr)[x] : ptr[x];
+                    if (v != expected)
+                        fprintf(stderr, "format=%x plane=%d (%d,%d) got %u, expected %u\n", format, plane, x, y, v, expected);
+                    assert(v == expected);
                 }
                 ptr += CVPixelBufferGetBytesPerRowOfPlane(out, plane);
             }
@@ -177,11 +187,25 @@ int main(void) {
     @autoreleasepool {
         testBoundedDetail();
         puts("PASS async NV12, ordered timestamps, flipped Y/UV, attachments, queue and pool limits");
-        testFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, NO, NO);
-        testFormat(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, NO, YES);
-        testFormat(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, YES, NO);
-        testFormat(kCVPixelFormatType_420YpCbCr10BiPlanarFullRange, YES, YES);
-        puts("PASS pixel-exact native video and full range Y + UV for NV12 and P010");
+        BMediaCameraOptions unsupported = {.width=32, .height=18, .flip=YES, .pixelFormat=kCVPixelFormatType_32BGRA};
+        assert(![[BMediaCamera alloc] initWithOptions:unsupported]);
+        for (int peak = 0; peak <= 1; ++peak) {
+            testFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 8, NO, peak);
+            testFormat(kCVPixelFormatType_422YpCbCr8BiPlanarVideoRange, 8, NO, peak);
+            testFormat(kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange, 8, NO, peak);
+            testFormat(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, 8, YES, peak);
+            testFormat(kCVPixelFormatType_422YpCbCr8BiPlanarFullRange, 8, YES, peak);
+            testFormat(kCVPixelFormatType_444YpCbCr8BiPlanarFullRange, 8, YES, peak);
+            testFormat(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, 10, NO, peak);
+            testFormat(kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange, 10, NO, peak);
+            testFormat(kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange, 10, NO, peak);
+            testFormat(kCVPixelFormatType_420YpCbCr10BiPlanarFullRange, 10, YES, peak);
+            testFormat(kCVPixelFormatType_422YpCbCr10BiPlanarFullRange, 10, YES, peak);
+            testFormat(kCVPixelFormatType_444YpCbCr10BiPlanarFullRange, 10, YES, peak);
+            testFormat(kCVPixelFormatType_422YpCbCr16BiPlanarVideoRange, 16, NO, peak);
+            testFormat(kCVPixelFormatType_444YpCbCr16BiPlanarVideoRange, 16, NO, peak);
+        }
+        puts("PASS direct camera 420/422/444, 8/10/16-bit Y and UV, full and video range, flip and peaking");
         testTemporal();
     }
     return 0;

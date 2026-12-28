@@ -42,13 +42,16 @@ pub fn apply_clarity(
     let lay = live_validate(frame, limits)?
     if !(options.amount >= -1.0 && options.amount <= 4.0) { fail .InvalidArgument }
     let out = if options.flip { apply_hflip(frame, limits)? } else { fv2_clone_packed_frame(frame, lay, limits)? }
+    // Without sharpening or a peak overlay, mirroring must carry every
+    // code unchanged, including superwhite and below-black camera samples.
+    let gain = std.f64.round(options.amount * 1024.0).to_i64()
+    if gain == 0 && options.peak == 0 { return move out }
     let w = frame.width.to_u64()
     let h = frame.height.to_u64()
     let stride = frame.strides[0]
     let (_, _, b) = fv_plane_dims(lay, w, h, 0)
     let (lo, hi) = live_clamp_range(frame, lay)
     let threshold = options.peak.to_i64() << (lay.bit_depth - 8).to_i64()
-    let gain = std.f64.round(options.amount * 1024.0).to_i64()
     for y in 0u64..h {
         let row = y * stride
         let above = if y > 0 { row - stride } else { row }

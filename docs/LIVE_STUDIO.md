@@ -216,11 +216,20 @@ The worker filters integer YUV planes without a BGRA intermediary where the
 filter supports that layout. Chroma sample pairs stay together when mirrored.
 
 For Mac callbacks compile [Camera.h](../apps/blood-media/native/Camera.h)
-with `studio.m` and the host framework list. Submit IOSurface-backed
-`420v`, `420f`, `x420` or `xf20` buffers with monotonically increasing
-timestamps. Match each instance to a fixed source format. A full queue
-rejects the submit without invoking completion. Accepted jobs retain the
-source and complete in order. Pass `cut=YES` at a discontinuity and retain
+with `studio.m` and the host framework list. Supply IOSurface-backed
+bi-planar YUV with monotonically increasing timestamps. The direct Metal
+detail, peaking and flip path accepts these formats.
+
+| Chroma | 8-bit video / full | 10-bit video / full | 16-bit video |
+|---|---|---|---|
+| 4:2:0 | `420v` / `420f` | `x420` / `xf20` | — |
+| 4:2:2 | `422v` / `422f` | `x422` / `xf22` | `sv22` |
+| 4:4:4 | `444v` / `444f` | `x444` / `xf44` | `sv44` |
+
+The shader uses the actual dimensions of each plane. A flip alone preserves
+headroom and footroom. Match each instance to a fixed source format. A full
+queue rejects the submit without invoking completion. Accepted jobs retain
+the source and complete in order. Pass `cut=YES` at a discontinuity and retain
 a result if it must outlive the callback. A null result indicates a processor
 failure. The adapter does not open a camera. Unsupported combinations of
 temporal filtering and sample layout fail at configuration.

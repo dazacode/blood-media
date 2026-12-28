@@ -1,8 +1,37 @@
-// Direct 8-bit NV12 and 10-bit P010 Y and UV operations on IOSurface planes. The integer
+// Direct 8-, 10- and 16-bit Y and UV operations on IOSurface planes. The integer
 // expressions match media.filter's scalar definitions, including edge clamp,
 // signed division, flip direction and Q4.12 rounding. No RGB intermediary.
 #import <Metal/Metal.h>
 #import <CoreVideo/CoreVideo.h>
+
+// FourCC defines the code range and word packing. Plane geometry and
+// padding come from Core Video, including the full-width UV plane in 4:4:4.
+typedef struct { int bits; BOOL full; } BMPlaneCodes;
+static BMPlaneCodes planeCodes(OSType format) {
+    switch (format) {
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+        case kCVPixelFormatType_422YpCbCr8BiPlanarVideoRange:
+        case kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange:
+            return (BMPlaneCodes){8, NO};
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+        case kCVPixelFormatType_422YpCbCr8BiPlanarFullRange:
+        case kCVPixelFormatType_444YpCbCr8BiPlanarFullRange:
+            return (BMPlaneCodes){8, YES};
+        case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
+        case kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange:
+        case kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange:
+            return (BMPlaneCodes){10, NO};
+        case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
+        case kCVPixelFormatType_422YpCbCr10BiPlanarFullRange:
+        case kCVPixelFormatType_444YpCbCr10BiPlanarFullRange:
+            return (BMPlaneCodes){10, YES};
+        case kCVPixelFormatType_422YpCbCr16BiPlanarVideoRange:
+        case kCVPixelFormatType_444YpCbCr16BiPlanarVideoRange:
+            return (BMPlaneCodes){16, NO};
+        default:
+            return (BMPlaneCodes){0};
+    }
+}
 
 #define BM_SOURCE(...) @#__VA_ARGS__
 static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
@@ -53,9 +82,10 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
         uint width = y.get_width(), height = y.get_height();
         if (xy.x >= width || xy.y >= height) return;
         int2 p = int2(xy);
-        // P010 stores each 10-bit code in the high bits of a word.
-        int unit = config[4] ? 4 : 1;
-        float codes = config[4] ? (65535.0f / 64) : 255.0f;
+        // Ten-bit samples are high-aligned in a 16-bit word. The 8-
+        // and 16-bit formats use every bit of their respective textures.
+        int unit = 1 << config[4];
+        float codes = config[4] == 2 ? 65535.0f / 64 : float(256 * unit - 1);
         int lo = config[5] ? 0 : 16 * unit;
         int hi = config[5] ? 256 * unit - 1 : 235 * unit;
         int v = luma(y, p, codes);
@@ -72,7 +102,7 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
                 }
             }
             v = clamp((sum + 2048) / 4096, 0, 255);
-        } else {
+        } else if (config[1] || config[2]) {
             int edge = 4*v - luma(y,p+int2(-1,0),codes) - luma(y,p+int2(1,0),codes)
                            - luma(y,p+int2(0,-1),codes) - luma(y,p+int2(0,1),codes);
             if (config[2] > 0 && abs(edge) >= config[2] * unit) v = (v > (lo + hi) / 2) ? lo : hi;
@@ -80,8 +110,8 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
         }
         uint2 d = config[3] ? uint2(width - 1 - xy.x, xy.y) : xy;
         dstY.write(float4(float(v)/codes), d);
-        if (xy.x < width / 2 && xy.y < height / 2) {
-            uint2 dc = config[3] ? uint2(width / 2 - 1 - xy.x, xy.y) : xy;
+        if (xy.x < uv.get_width() && xy.y < uv.get_height()) {
+            uint2 dc = config[3] ? uint2(uv.get_width() - 1 - xy.x, xy.y) : xy;
             dstUV.write(uv.read(xy), dc);
         }
     }
@@ -207,16 +237,14 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
         IOSurfaceRef surface = CVPixelBufferGetIOSurface(pb);
         NSUInteger p = index & 1;
         OSType format = CVPixelBufferGetPixelFormatType(pb);
-        BOOL ten = format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
-                   format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+        BMPlaneCodes signal = planeCodes(format);
+        if (!signal.bits || !surface || CVPixelBufferGetPlaneCount(pb) != 2) return NO;
         if (!index && !_config[0]) {
-            _config[4] = ten;
-            _config[5] = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
-                         format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+            _config[4] = signal.bits - 8;
+            _config[5] = signal.full;
         }
-        if (!surface || CVPixelBufferGetPlaneCount(pb) != 2) return NO;
         MTLTextureDescriptor *desc = [MTLTextureDescriptor
-            texture2DDescriptorWithPixelFormat:ten ? (p ? MTLPixelFormatRG16Unorm : MTLPixelFormatR16Unorm)
+            texture2DDescriptorWithPixelFormat:signal.bits > 8 ? (p ? MTLPixelFormatRG16Unorm : MTLPixelFormatR16Unorm)
                                                : (p ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm)
             width:CVPixelBufferGetWidthOfPlane(pb, p) height:CVPixelBufferGetHeightOfPlane(pb, p) mipmapped:NO];
         desc.usage = index < 2 ? MTLTextureUsageShaderRead : MTLTextureUsageShaderWrite;
@@ -236,7 +264,7 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
     [run setBytes:_taps length:sizeof _taps atIndex:1];
     if (_pattern) [run setBuffer:_pattern offset:0 atIndex:2];
     else [run setBytes:_taps length:sizeof _taps atIndex:2];
-    // The HDR kernel owns a 2×2 cell. Direct P010 detail writes one luma
+    // The HDR kernel owns a 2×2 cell. Direct camera detail writes one luma
     // sample per invocation, even though both processors use 16-bit textures.
     int plane = _chromaGrid ? 3 : 2;
     MTLSize groups = MTLSizeMake((textures[plane].width + 15) / 16, (textures[plane].height + 15) / 16, 1);

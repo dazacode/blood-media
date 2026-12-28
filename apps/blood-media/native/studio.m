@@ -539,8 +539,7 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
         o.width > 8192 || o.height > 8192 || o.strength > 100 ||
         o.clarityQ10 < -1024 || o.clarityQ10 > 4096) return nil;
     _format = o.pixelFormat ?: nv12;
-    if (_format != nv12 && _format != p010 && _format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange &&
-        _format != kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) return nil;
+    if (!planeCodes(_format).bits) return nil;
     _width = o.width;
     _height = o.height;
     if (o.clarityQ10 || o.peak || o.flip) {

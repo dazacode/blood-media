@@ -42,9 +42,9 @@ let width = 320, height = 180, area = width * height
 let offsets = [0, 4, -3, 4, 0, -4, 0, 3, -2, 0, 4, 0]
 
 func movie(_ file: String, _ w: Int, _ h: Int, _ format: String, _ frames: [Data],
-           aspect: String = "1:1", cicp: String? = nil) throws {
+           aspect: String = "1:1", cicp: String? = nil, scan: String = "p") throws {
     let tags = cicp.map { " XBMCICP=" + $0 } ?? ""
-    var data = Data("YUV4MPEG2 W\(w) H\(h) F60:1 Ip A\(aspect) C\(format)\(tags)\n".utf8)
+    var data = Data("YUV4MPEG2 W\(w) H\(h) F60:1 I\(scan) A\(aspect) C\(format)\(tags)\n".utf8)
     for pixels in frames {
         data.append(contentsOf: "FRAME\n".utf8)
         data.append(pixels)
@@ -147,10 +147,27 @@ func testProgram() throws {
             try check(!fs.fileExists(atPath: path(file).path), "aspect mismatch left a recording")
         }
     }
+    // A Y4M stream declares the field order once, before the delayed queue drains.
+    let dark = Data(repeating: 18, count: 32 * 18) + Data(repeating: 128, count: 32 * 9)
+    for order in ["p","t","b","m","?"] {
+        try movie("feed-\(order).y4m", 32, 18, "420mpeg2", [dark,dark,dark,dark,dark,dark], scan:order)
+        try movie("other-\(order).y4m", 32, 18, "420mpeg2", Array(repeating: frame, count: 6), scan:order)
+    }
+    for (a,b) in [("p","t"),("b","p"),("t","b"),("p","m"),("m","m"),("?","p"),("t","t"),("b","b"),("?","?")] {
+        let file = "fields-\(a)-\(b).y4m"
+        let args = ["studio", "-i", "feed-\(a).y4m", "-i", "other-\(b).y4m", "-live", spec, "-delay", "2", file]
+        if a == b && a != "m" {
+            try run(args)
+            try check(read(file) == read("other-\(b).y4m"), "field order changed after drain for \(a)")
+        } else {
+            try run(args, reject:true)
+            try check(!fs.fileExists(atPath: path(file).path), "incompatible fields left a recording")
+        }
+    }
     try run(cmd + ["cam.y4m"], reject:true)
     try check(read("cam.y4m") == read("clock.y4m"), "existing file changed")
     try run(["studio", "-i", "src.y4m", "-live", "[a]colorscope=x=4:y=6:w=16:h=10[out]", "scope.y4m"])
-    print("PASS switch, delayed drain, portable scope and exclusive recording")
+    print("PASS switch, field order, delayed drain, portable scope and exclusive recording")
 }
 
 // Bound the wait for each read. Do not assume a frame fits in one pipe write.
@@ -230,6 +247,10 @@ func testMatte() throws {
     try run(args + ["short.y4m", "-vf", "depth=mode=heatmap", "unfinished.y4m"], reject:true)
     try check(!fs.fileExists(atPath: path("unfinished.y4m").path), "failed depth left a partial program")
     try run(args + ["matte.y4m", "-vf", "depth=model=local.mlpackage", "both.y4m"], reject:true)
+    try movie("wrong-fields.y4m", width, height, "mono", [Data(repeating: 255, count: area)], scan:"t")
+    let fields = try run(args + ["wrong-fields.y4m", "-vf", "depth=mode=cutout", "field-key.y4m"], reject:true)
+    try check(fields.contains("InvalidArgument") && !fs.fileExists(atPath: path("field-key.y4m").path),
+              "scan mismatch must fail before the first program frame")
     let absent = try run(["studio","-i","src.y4m","-vf","depth=model=missing.mlmodelc:mode=map",
                           "absent.y4m"], reject:true)
     try check(absent.contains("NotFound") && !fs.fileExists(atPath: path("absent.y4m").path),

@@ -24,13 +24,20 @@ priv fn studio_reader(limits: media.core.Limits) -> ProgramReader
     ProgramReader { demux: move demux, sizes: move sizes, strides: move strides }
 }
 
+// The raw Y4M reader maps mixed and unknown field order to the same
+// per-frame flags as progressive. Compare the stream declarations as well.
+priv fn studio_scan(stream: media.core.StreamInfo) -> str {
+    if media.container.find_tag(stream.tags, "y4m.interlace") is .Some(code) { return code.to_owned() }
+    "?"
+}
+
 pub service Standby {
-    fn format() -> Option<media.core.VideoParams>
+    fn format() -> Option<(media.core.VideoParams, str)>
     fn read() -> Option<media.core.VideoFrame> fails { media.core.Error }
 }
 
 pub layer Standby.Off: Standby {
-    fn format() -> Option<media.core.VideoParams> { .None }
+    fn format() -> Option<(media.core.VideoParams, str)> { .None }
     fn read() -> Option<media.core.VideoFrame> fails { media.core.Error } { .None }
 }
 
@@ -43,10 +50,11 @@ priv fn studio_second(limits: media.core.Limits) -> Shared<Mutex<ProgramReader>>
 pub layer Standby.Camera(limits: media.core.Limits): Standby
     needs { media.io.Source } fails { media.core.Error } {
     let state: Shared<Mutex<ProgramReader>> = studio_second(limits)?
-    fn format() -> Option<media.core.VideoParams> {
+    fn format() -> Option<(media.core.VideoParams, str)> {
         Shared.with_mutex(state) { r =>
-            match r.demux.info().streams[0].params {
-                .Video(params) => .Some(params)
+            let video = r.demux.info().streams[0]
+            match video.params {
+                .Video(params) => .Some((params, studio_scan(video)))
                 _ => .None
             }
         }
@@ -64,7 +72,12 @@ priv fn studio_program(
     let info = source.demux.info().to_owned()
     let .Video(params) = info.streams[0].params else { fail .InvalidArgument }
     let other = Standby.format()
-    if other is .Some(b) && b.frame_rate != params.frame_rate { fail .InvalidArgument }
+    let scan = studio_scan(info.streams[0])
+    if other is .Some((b, order)) {
+        if b.frame_rate != params.frame_rate || order != scan { fail .InvalidArgument }
+        // Mixed ordering would require matching the field tags at each tick.
+        if scan == "m" { fail .Unsupported }
+    }
     let needed = if other.is_some() { 2u64 } else { 1u64 }
     if live.inputs().len() != needed || live.outputs().len() != 1 { fail .InvalidArgument }
     let mux = media.container.AnyStreamMuxer.from_format(.Y4m, media.container.MuxOptions { limits: limits.clone() })?
@@ -92,6 +105,10 @@ priv fn studio_program(
         if live.output_tick() != .Some(emitted) { fail .Malformed }
         let frames = live.take()
         let .Some(.Video(frame)) = frames.try_remove(0) else { fail .Unsupported }
+        // One stream header describes every frame, including the first
+        // selected backup and any frames still queued when the inputs end.
+        if frame.interlaced != (scan == "t" || scan == "b") ||
+           frame.top_field_first != (scan == "t") { fail .Unsupported }
         studio_report(mut frame, emitted)?
         if emitted == 0 {
             result = media.core.VideoParams {
@@ -101,6 +118,7 @@ priv fn studio_program(
             let layout = media.video.raw_video_plane_layout(frame.width, frame.height, frame.format, limits)?
             for p in layout { rows.push(p.rows); bytes.push(p.row_bytes) }
             info.streams[0].params = .Video(result)
+            if scan == "?" { media.container.upsert_tag(mut info.streams[0].tags, "y4m.interlace", scan) }
             mux.write_header(info)?
         } else if frame.width != result.width || frame.height != result.height ||
                   frame.format != result.format || frame.color != result.color ||

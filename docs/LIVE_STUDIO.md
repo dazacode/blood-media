@@ -93,8 +93,10 @@ looks for a local change in the selected region. Set `idle` for the
 inactivity window, `change` for the change threshold, `dark` for the black
 level and `hold` for the minimum time on standby in ticks. The primary clock
 continues across switches. Match size, pixel format, sample aspect ratio and
-color at the switch. Equivalent ratios such as 8:9 and 16:18 share the
-primary's header. Both sources must deliver frames while on standby.
+color at the switch. Both feeds must declare the same scan type and field
+order. Switching between mixed-interlace streams is unsupported. Equivalent
+aspect ratios such as 8:9 and 16:18 share the primary's header. Both sources
+must deliver frames while on standby.
 These rules detect visual events. Silence detection is a separate audio job.
 
 ### Follow a subject or supply a matte
@@ -112,8 +114,9 @@ look-ahead. A change of scene can reset the trajectory. Rolling-shutter
 correction and gyroscope input are outside the translation model.
 
 `person` obtains a foreground confidence mask from Vision. `-depth` takes a
-synchronized 8-bit `Cmono` Y4M focus mask with matching dimensions, rate
-and frame count. Provide 0 for background and 255 for sharp foreground.
+synchronized 8-bit `Cmono` Y4M focus mask with matching dimensions, frame
+rate, scan declaration and frame count. Use progressive sources and provide
+0 for background and 255 for sharp foreground.
 Normalize physical distance or disparity to this convention before use.
 Neither the confidence map nor the heatmap measures distance.
 

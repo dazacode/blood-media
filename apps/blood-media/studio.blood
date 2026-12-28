@@ -285,7 +285,12 @@ priv fn studio_video(spec: str, interval: u64, prefix: str, limits: media.core.L
     let info = demux.info().to_owned()
     if info.streams.len() != 1 { fail .InvalidArgument }
     let .Video(params) = info.streams[0].params else { fail .InvalidArgument }
-    if depth is .Some(d) && (d.format != .Gray8 || d.frame_rate != params.frame_rate) { fail .InvalidArgument }
+    if depth is .Some((d, scan)) {
+        if d.format != .Gray8 || d.frame_rate != params.frame_rate || scan != studio_scan(info.streams[0]) {
+            fail .InvalidArgument
+        }
+        if scan == "m" { fail .Unsupported }
+    }
     let layout = media.video.raw_video_plane_layout(params.width, params.height, params.format, limits)?
     let sizes: Vec<u64> = []
     let strides: Vec<u64> = []

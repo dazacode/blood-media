@@ -121,6 +121,27 @@ test "live scope ROI counts and scene trigger hold, release and seek behavior" {
     assert out.planes[0][0] == 100 && out.timing.pts == .Some(245)
 }
 
+test "live switching rejects a scan or field-order change without arming the hold" {
+    let limits = media.core.Limits.strict()
+    let director = SceneDirector.new(SceneOptions { trigger: .Dark, hold: 3 })?
+    let dark = live_gray(8, 8, 0, 1)
+    let backup = live_gray(8, 8, 80, 13)
+    backup.interlaced = true
+    assert (try director.select(dark.clone(), backup.clone(), limits)) is .Err(media.core.Error.InvalidArgument)
+    dark.interlaced = true
+    dark.top_field_first = true
+    assert (try director.select(dark.clone(), backup.clone(), limits)) is .Err(media.core.Error.InvalidArgument)
+    backup.top_field_first = true
+    let bright = live_gray(8, 8, 155, 2)
+    bright.interlaced = true
+    bright.top_field_first = true
+    assert director.select(move bright, backup.clone(), limits)?.planes[0][0] == 155
+    dark.timing.pts = .Some(3)
+    let selected = director.select(move dark, move backup, limits)?
+    assert selected.interlaced && selected.top_field_first && selected.planes[0][0] == 80
+    assert selected.timing.pts == .Some(3)
+}
+
 test "live switching validates sample aspect before advancing scene history" {
     let lim = media.core.Limits.strict()
     let dark = SceneDirector.new(SceneOptions { trigger: .Dark })?

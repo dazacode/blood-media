@@ -25,10 +25,12 @@ priv layer Bridge: media.hwaccel.videotoolbox.Driver needs { Native } {
 
 priv fn macos_cli() -> u8 needs {
     std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks,
-    media.hwaccel.Accelerator, media.hwaccel.videotoolbox.Driver,
+    media.hwaccel.Accelerator, media.hwaccel.videotoolbox.Driver, Studio, Native,
 } {
     let args = std.os.args()
-    if args.len() == 1 && args[0] == "bench-videotoolbox" {
+    if !args.is_empty() && args[0] == "studio" {
+        studio_cli(args)
+    } else if args.len() == 1 && args[0] == "bench-videotoolbox" {
         benchmark("")
     } else if args.len() == 3 && args[0] == "bench-videotoolbox" && args[1] == "--codec" {
         benchmark(args[2])

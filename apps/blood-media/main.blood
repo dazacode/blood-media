@@ -8,7 +8,7 @@ pub fn main() -> u8 {
         if std.os.target() is .MacOs {
             let state = media.hwaccel.videotoolbox.State.new_shared()
             defer media.hwaccel.videotoolbox.State.release(move state)
-            provide { std.tasks.PoolTasks, Native, Bridge, media.hwaccel.Accelerator.None, media.hwaccel.videotoolbox.Apple(state) } {
+            provide { std.tasks.PoolTasks, Native, Studio, Bridge, media.hwaccel.Accelerator.None, media.hwaccel.videotoolbox.Apple(state) } {
                 defer media.hwaccel.videotoolbox.State.close_sessions(state)
                 provide { media.hwaccel.Accelerator.Guarded(media.hwaccel.ResourceLimits.default(), media.core.Limits.default()) } {
                     return macos_cli()
@@ -302,7 +302,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { media.core.Error } {
         """
     )?
     if std.os.target() is .MacOs {
-        write_stdout("\n\n  macOS uses VideoToolbox automatically when available. Use -hwaccel none before -i for software.\n  hwaccels --codecs | --codec NAME [--json]  Check support by codec and direction\n  bench-videotoolbox [--codec NAME|all]      Compare software with Apple hardware\n")?
+        write_stdout("\n\n  macOS uses VideoToolbox automatically when available. Use -hwaccel none before -i for software.\n  hwaccels --codecs | --codec NAME [--json]  Check support by codec and direction\n  bench-videotoolbox [--codec NAME|all]      Compare software with Apple hardware\n  studio --help                              Live Apple frame processors and voice isolation\n")?
     } else { write_stdout("\n")? }
 }
 

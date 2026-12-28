@@ -116,11 +116,80 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
         }
     }
 );
+// Co-sited form of media.filter.TemporalState. A whole 16x16 group
+// shares a scene gate. History is private to this stream and stored in
+// sample codes so the 8-, 10- and 16-bit paths use the same integer math.
+static NSString *const temporalSource = @"#include <metal_stdlib>\n" BM_SOURCE(
+    using namespace metal;
+
+    int filtered(int sample, device ushort &previous, int gain, int limit) {
+        if (gain) {
+            int old = previous;
+            int delta = abs(sample - old);
+            if (delta < limit) {
+                int a = gain * (limit - delta) / limit;
+                sample = (sample * (256 - a) + old * a + 128) >> 8;
+            }
+        }
+        previous = ushort(sample);
+        return sample;
+    }
+
+    kernel void live_temporal(texture2d<float, access::read> y [[texture(0)]],
+                              texture2d<float, access::read> uv [[texture(1)]],
+                              texture2d<float, access::write> destY [[texture(2)]],
+                              texture2d<float, access::write> destUV [[texture(3)]],
+                              constant int *cfg [[buffer(0)]],
+                              device ushort *history [[buffer(2)]],
+                              uint2 xy [[thread_position_in_grid]],
+                              uint2 local [[thread_position_in_threadgroup]]) {
+        uint w = y.get_width(), h = y.get_height();
+        float codes = cfg[4] == 0 ? 255.0f : cfg[4] == 2 ? 65535.0f / 64 : 65535.0f;
+        int limit = cfg[2] << cfg[4];
+        threadgroup int gain;
+        // The first lane samples the same 4x4 grid as the scalar kernel.
+        // Keep the other lanes at the barrier until all history reads for
+        // the block are complete, including partial tiles at the edges.
+        if (!local.x && !local.y) {
+            gain = 0;
+            if (cfg[3] && cfg[1]) {
+                int sum = 0, n = 0;
+                for (uint j = xy.y; j < min(xy.y + 16, h); j += 4) {
+                    for (uint i = xy.x; i < min(xy.x + 16, w); i += 4) {
+                        int value = int(round(y.read(uint2(i, j)).r * codes));
+                        sum += abs((value >> cfg[4]) - (int(history[j * w + i]) >> cfg[4]));
+                        ++n;
+                    }
+                }
+                if ((sum + n/2)/n < cfg[2]) gain = cfg[1];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        if (xy.x >= w || xy.y >= h) return;
+        int v = int(round(y.read(xy).r * codes));
+        v = filtered(v, history[xy.y*w+xy.x], gain, limit);
+        destY.write(float4(float(v)/codes), xy);
+
+        // Assign each pair to its co-sited luma lane so a rejected block
+        // cannot blend chroma from a different scene.
+        uint2 ratio = uint2(w / uv.get_width(), h / uv.get_height());
+        if (any(xy % ratio != uint2(0))) return;
+        uint2 pair = xy / ratio;
+        uint at = w*h + 2*(pair.y * uv.get_width() + pair.x);
+        int2 c = int2(round(uv.read(pair).rg * codes));
+        c.x = filtered(c.x, history[at], gain, limit);
+        c.y = filtered(c.y, history[at+1], gain, limit);
+        destUV.write(float4(float2(c)/codes, 0.0f, 0.0f), pair);
+    }
+);
+
 #import "ScaleAndHDR.h"
 #import "Defocus.h"
 #undef BM_SOURCE
 
 @interface BMLuma : NSObject
+- (instancetype)initTemporal:(uint32_t)value;
+- (void)clearTemporal;
 - (instancetype)initScale;
 - (instancetype)initDefocus:(uint32_t)radius;
 - (BOOL)setMask:(const uint8_t *)data width:(size_t)w height:(size_t)h stride:(size_t)stride;
@@ -138,7 +207,9 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
     int16_t _taps[135];
     BOOL _ready;
     BOOL _chromaGrid;
-    id<MTLBuffer> _pattern;
+    BOOL _temporal;
+    // One private YUV history for denoise, or the host-supplied film table.
+    id<MTLBuffer> _samples;
     id<MTLTexture> _matte;
 }
 - (instancetype)initWithSource:(NSString *)source kernel:(NSString *)entry {
@@ -154,6 +225,17 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
     if (!_queue || !_pipeline) return nil;
     _ready = YES;
     return self;
+}
+- (instancetype)initTemporal:(uint32_t)value {
+    self = [self initWithSource:temporalSource kernel:@"live_temporal"];
+    if (!self || (value & 511) > 256 || !(value >> 9) || (value >> 17)) return nil;
+    _temporal = YES;
+    _config[1] = value & 511; // Q8 history weight
+    _config[2] = value >> 9;  // 8-bit rejection threshold
+    return self;
+}
+- (void)clearTemporal {
+    if (_temporal) _config[3] = 0;
 }
 - (instancetype)initDefocus:(uint32_t)radius {
     self = [self initWithSource:defocusSource kernel:@"live_defocus"];
@@ -215,10 +297,10 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
     // Bound every 34x34 window, including partial blocks at the bottom right.
     for (size_t i = 82 * 73; i < n; ++i)
         if (table[i] < 0 || table[i] % 82 > 39 || table[i] / 82 > 39) return NO;
-    if (!_pattern || _pattern.length != sizeof *table * n)
-        _pattern = [_queue.device newBufferWithLength:sizeof *table * n options:MTLResourceStorageModeShared];
-    if (!_pattern || !_pattern.contents) return NO;
-    memcpy(_pattern.contents, table, n * sizeof *table);
+    if (!_samples || _samples.length != sizeof *table * n)
+        _samples = [_queue.device newBufferWithLength:sizeof *table * n options:MTLResourceStorageModeShared];
+    if (!_samples || !_samples.contents) return NO;
+    memcpy(_samples.contents, table, n * sizeof *table);
     _config[0] = 2;
     _config[1] = strength;
     _config[2] = !!limited;
@@ -252,6 +334,20 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
         textures[index] = [_queue.device newTextureWithDescriptor:desc iosurface:surface plane:p];
         if (!textures[index]) return NO;
     }
+    if (_temporal) {
+        // No decoded surface stays leased past this call. One private
+        // ushort for each real sample, with no row padding or RGB copy.
+        if (CVPixelBufferGetPixelFormatType(src) != CVPixelBufferGetPixelFormatType(dst) ||
+            textures[0].width != textures[2].width || textures[0].height != textures[2].height ||
+            textures[1].width != textures[3].width || textures[1].height != textures[3].height ||
+            !textures[1].width || !textures[1].height || textures[0].width > 8192 || textures[0].height > 8192 ||
+            textures[1].width > textures[0].width || textures[1].height > textures[0].height ||
+            textures[0].width % textures[1].width || textures[0].height % textures[1].height) return NO;
+        NSUInteger bytes = (textures[0].width * textures[0].height +
+                            2 * textures[1].width * textures[1].height) * sizeof(uint16_t);
+        if (!_samples) _samples = [_queue.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        if (!_samples || _samples.length != bytes) return NO;
+    }
     id<MTLComputeCommandEncoder> run = [command computeCommandEncoder];
     if (!run) return NO;
     [run setComputePipelineState:_pipeline];
@@ -262,9 +358,9 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
     }
     [run setBytes:_config length:sizeof _config atIndex:0];
     [run setBytes:_taps length:sizeof _taps atIndex:1];
-    if (_pattern) [run setBuffer:_pattern offset:0 atIndex:2];
+    if (_samples) [run setBuffer:_samples offset:0 atIndex:2];
     else [run setBytes:_taps length:sizeof _taps atIndex:2];
-    // The HDR kernel owns a 2×2 cell. Direct camera detail writes one luma
+    // The HDR kernel owns a 2×2 cell. Capture kernels write one luma
     // sample per invocation, even though both processors use 16-bit textures.
     int plane = _chromaGrid ? 3 : 2;
     MTLSize groups = MTLSizeMake((textures[plane].width + 15) / 16, (textures[plane].height + 15) / 16, 1);
@@ -272,6 +368,8 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
     [run endEncoding];
     [command commit];
     [command waitUntilCompleted];
-    return command.status == MTLCommandBufferStatusCompleted;
+    BOOL ok = command.status == MTLCommandBufferStatusCompleted;
+    if (_temporal) _config[3] = ok;
+    return ok;
 }
 @end

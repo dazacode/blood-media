@@ -2,11 +2,16 @@
 #import "../native/Camera.h"
 #include <assert.h>
 
-static CVPixelBufferRef makeFrame(int w, int h, int n) CF_RETURNS_RETAINED {
+static CVPixelBufferRef makeSurface(int w, int h, OSType format) CF_RETURNS_RETAINED {
     NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey:@{}, (id)kCVPixelBufferMetalCompatibilityKey:@YES};
     CVPixelBufferRef frame = NULL;
-    assert(!CVPixelBufferCreate(NULL, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                               (__bridge CFDictionaryRef)attrs, &frame));
+    assert(!CVPixelBufferCreate(NULL, w, h, format, (__bridge CFDictionaryRef)attrs, &frame));
+    assert(CVPixelBufferGetPlaneCount(frame) == 2);
+    return frame;
+}
+
+static CVPixelBufferRef makeFrame(int w, int h, int n) CF_RETURNS_RETAINED {
+    CVPixelBufferRef frame = makeSurface(w, h, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
     CVBufferSetAttachment(frame, kCVImageBufferColorPrimariesKey,
                           kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
     assert(!CVPixelBufferLockBaseAddress(frame, 0));
@@ -107,10 +112,7 @@ static void testFormat(OSType format, int depth, BOOL full, BOOL peak) {
     BMediaCameraOptions options = {.width=34, .height=18, .flip=YES, .peak=peak, .pixelFormat=format};
     BMediaCamera *stream = [[BMediaCamera alloc] initWithOptions:options];
     assert(stream);
-    CVPixelBufferRef frame = NULL;
-    NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey:@{}, (id)kCVPixelBufferMetalCompatibilityKey:@YES};
-    assert(!CVPixelBufferCreate(NULL, 34, 18, format, (__bridge CFDictionaryRef)attrs, &frame));
-    assert(CVPixelBufferGetPlaneCount(frame) == 2);
+    CVPixelBufferRef frame = makeSurface(34, 18, format);
     assert(!CVPixelBufferLockBaseAddress(frame, 0));
     for (int plane = 0; plane < 2; ++plane) {
         uint8_t *ptr = CVPixelBufferGetBaseAddressOfPlane(frame, plane);
@@ -160,8 +162,77 @@ static void testFormat(OSType format, int depth, BOOL full, BOOL peak) {
     waitFor(done);
 }
 
+// Use partial 16×16 groups and advance chroma by a small delta even
+// across a luma cut. Both UV components must obey the luma scene gate.
+static void testHistory(OSType format, int depth) {
+    BMediaCameraOptions cfg = {.width=34, .height=18, .pixelFormat=format,
+                               .denoise=BMediaDenoiseMetal, .strength=50, .threshold=32};
+    BMediaCamera *stream = [[BMediaCamera alloc] initWithOptions:cfg];
+    assert(stream);
+    CVPixelBufferRef frame = makeSurface(34, 18, format);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    const int levels[] = {100,108,108,180,172,176,184};
+    int old[3] = {0};
+    int unit = 1 << (depth - 8), shift = depth == 10 ? 6 : 0;
+    for (int i = 0; i < 7; ++i) {
+        int code[] = {levels[i] * unit, (90 + 4 * i) * unit, (170 - 4 * i) * unit};
+        // First frame, hard luma step, explicit cut, then a PTS rewind.
+        BOOL reset = i == 0 || i == 3 || i == 5 || i == 6;
+        for (int k = 0; k < 3; ++k) {
+            int d = abs(code[k] - old[k]);
+            int a = reset ? 0 : 128 * (32 * unit - d) / (32 * unit);
+            old[k] = (code[k] * (256 - a) + old[k] * a + 128) / 256;
+        }
+        assert(!CVPixelBufferLockBaseAddress(frame, 0));
+        for (int p = 0; p < 2; ++p) {
+            uint8_t *ptr = CVPixelBufferGetBaseAddressOfPlane(frame,p);
+            int columns = (int)CVPixelBufferGetWidthOfPlane(frame,p) * (p ? 2 : 1);
+            int rows = (int)CVPixelBufferGetHeightOfPlane(frame,p);
+            for (int y = 0; y < rows; ++y) {
+                for (int x = 0; x < columns; ++x) {
+                    int value = code[p ? 1 + x%2 : 0] << shift;
+                    if (depth > 8) ((uint16_t *)ptr)[x] = (uint16_t)value;
+                    else ptr[x] = (uint8_t)value;
+                }
+                ptr += CVPixelBufferGetBytesPerRowOfPlane(frame,p);
+            }
+        }
+        assert(!CVPixelBufferUnlockBaseAddress(frame, 0));
+        int expectedY = old[0] << shift, expectedU = old[1] << shift, expectedV = old[2] << shift;
+        CMTime tick = CMTimeMake(i == 6 ? 1 : i,60);
+        BOOL ok = [stream submit:frame time:tick cut:i == 5 completion:^(CVPixelBufferRef out, CMTime pts) {
+            assert(out && CMTimeCompare(pts,tick) == 0);
+            assert(!CVPixelBufferLockBaseAddress(out,kCVPixelBufferLock_ReadOnly));
+            for (int p = 0; p < 2; ++p) {
+                const uint8_t *ptr = CVPixelBufferGetBaseAddressOfPlane(out,p);
+                int columns = (int)CVPixelBufferGetWidthOfPlane(out,p) * (p ? 2 : 1);
+                int rows = (int)CVPixelBufferGetHeightOfPlane(out,p);
+                for (int y = 0; y < rows; ++y) {
+                    for (int x = 0; x < columns; ++x) {
+                        int value = depth > 8 ? ((const uint16_t *)ptr)[x] : ptr[x];
+                        int expected = p ? (x%2 ? expectedV : expectedU) : expectedY;
+                        assert(value == expected);
+                    }
+                    ptr += CVPixelBufferGetBytesPerRowOfPlane(out,p);
+                }
+            }
+            assert(!CVPixelBufferUnlockBaseAddress(out,kCVPixelBufferLock_ReadOnly));
+            dispatch_semaphore_signal(done);
+        }];
+        assert(ok);
+        waitFor(done);
+    }
+    CVPixelBufferRelease(frame);
+}
+
+static void testLayout(OSType format, int depth, BOOL full) {
+    testFormat(format, depth, full, NO);
+    testFormat(format, depth, full, YES);
+    testHistory(format, depth);
+}
+
 static void testTemporal(void) {
-    BMediaCameraOptions cfg = {.width=1280, .height=720, .denoise=YES, .strength=75, .clarityQ10=192, .peak=15, .flip=YES};
+    BMediaCameraOptions cfg = {.width=1280, .height=720, .denoise=BMediaDenoiseVideoToolbox, .strength=75, .clarityQ10=192, .peak=15, .flip=YES};
     BMediaCamera *stream = [[BMediaCamera alloc] initWithOptions:cfg];
     if (!stream) {
         puts("SKIP VideoToolbox temporal configuration unavailable");
@@ -189,23 +260,31 @@ int main(void) {
         puts("PASS async NV12, ordered timestamps, flipped Y/UV, attachments, queue and pool limits");
         BMediaCameraOptions unsupported = {.width=32, .height=18, .flip=YES, .pixelFormat=kCVPixelFormatType_32BGRA};
         assert(![[BMediaCamera alloc] initWithOptions:unsupported]);
-        for (int peak = 0; peak <= 1; ++peak) {
-            testFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 8, NO, peak);
-            testFormat(kCVPixelFormatType_422YpCbCr8BiPlanarVideoRange, 8, NO, peak);
-            testFormat(kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange, 8, NO, peak);
-            testFormat(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, 8, YES, peak);
-            testFormat(kCVPixelFormatType_422YpCbCr8BiPlanarFullRange, 8, YES, peak);
-            testFormat(kCVPixelFormatType_444YpCbCr8BiPlanarFullRange, 8, YES, peak);
-            testFormat(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, 10, NO, peak);
-            testFormat(kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange, 10, NO, peak);
-            testFormat(kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange, 10, NO, peak);
-            testFormat(kCVPixelFormatType_420YpCbCr10BiPlanarFullRange, 10, YES, peak);
-            testFormat(kCVPixelFormatType_422YpCbCr10BiPlanarFullRange, 10, YES, peak);
-            testFormat(kCVPixelFormatType_444YpCbCr10BiPlanarFullRange, 10, YES, peak);
-            testFormat(kCVPixelFormatType_422YpCbCr16BiPlanarVideoRange, 16, NO, peak);
-            testFormat(kCVPixelFormatType_444YpCbCr16BiPlanarVideoRange, 16, NO, peak);
-        }
-        puts("PASS direct camera 420/422/444, 8/10/16-bit Y and UV, full and video range, flip and peaking");
+        unsupported.pixelFormat = 0;
+        unsupported.denoise = (BMediaDenoise)3;
+        assert(![[BMediaCamera alloc] initWithOptions:unsupported]);
+        unsupported.denoise = BMediaDenoiseVideoToolbox;
+        unsupported.threshold = 16;
+        assert(![[BMediaCamera alloc] initWithOptions:unsupported]);
+        unsupported.denoise = BMediaDenoiseOff;
+        unsupported.threshold = 0;
+        unsupported.strength = 25;
+        assert(![[BMediaCamera alloc] initWithOptions:unsupported]);
+        testLayout(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 8, NO);
+        testLayout(kCVPixelFormatType_422YpCbCr8BiPlanarVideoRange, 8, NO);
+        testLayout(kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange, 8, NO);
+        testLayout(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, 8, YES);
+        testLayout(kCVPixelFormatType_422YpCbCr8BiPlanarFullRange, 8, YES);
+        testLayout(kCVPixelFormatType_444YpCbCr8BiPlanarFullRange, 8, YES);
+        testLayout(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, 10, NO);
+        testLayout(kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange, 10, NO);
+        testLayout(kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange, 10, NO);
+        testLayout(kCVPixelFormatType_420YpCbCr10BiPlanarFullRange, 10, YES);
+        testLayout(kCVPixelFormatType_422YpCbCr10BiPlanarFullRange, 10, YES);
+        testLayout(kCVPixelFormatType_444YpCbCr10BiPlanarFullRange, 10, YES);
+        testLayout(kCVPixelFormatType_422YpCbCr16BiPlanarVideoRange, 16, NO);
+        testLayout(kCVPixelFormatType_444YpCbCr16BiPlanarVideoRange, 16, NO);
+        puts("PASS direct 420/422/444 at 8/10/16 bits, both ranges, flip, peaking, Y/UV history and resets");
         testTemporal();
     }
     return 0;

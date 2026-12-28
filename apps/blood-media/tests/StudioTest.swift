@@ -351,6 +351,48 @@ func testLiveCurves() throws {
     print("PASS between-frame RGB edits, partial table rollback and recovery")
 }
 
+// Exercise the same-frame gate, partial tiles, varying chroma, cuts and
+// state across an IOSurface handoff to a second Metal kernel.
+func testMetalHistory() throws {
+    let w = 34, h = 18, pixels = w * h
+    let levels = [106, 111, 109, 194, 190, 187, 54, 56]
+    var frames = [Data]()
+    for (tick, level) in levels.enumerated() {
+        var frame = Data(capacity: pixels * 3 / 2)
+        for i in 0..<(pixels * 3 / 2) {
+            let code = i < pixels ? level : (i < pixels * 5 / 4 ? 105 : 156)
+            let jitter = (i * 17 + tick * 5) % 13 - 6
+            frame.append(UInt8(code + jitter))
+        }
+        frames.append(frame)
+    }
+    try movie("history.y4m", w, h, "420mpeg2", frames)
+    for (index, weight) in ["0", "0.65", "1"].enumerated() {
+        let spec = "temporaldenoise=strength=\(weight):threshold=32"
+        let ref = "history-cpu-\(index).y4m", gpu = "history-gpu-\(index).y4m"
+        try run(["studio", "-i", "history.y4m", "-live", "[in]\(spec)[out]", ref])
+        try effect("mtl" + spec, gpu, from:"history.y4m")
+        let result = try planes(gpu, w, h, count:levels.count)
+        let scalar = try planes(ref, w, h, count:levels.count)
+        try check(result == scalar, "Metal Y/U/V history differs from Blood at \(weight)")
+        for j in [0,3,6] {
+            try check(Data(result[j]) == frames[j], "stale chroma or luma on first frame or cut")
+        }
+        if index == 0 {
+            try check(read(gpu) == read("history.y4m"), "zero-strength history must be dry")
+        } else {
+            try check(Data(result[1].prefix(pixels)) != frames[1].prefix(pixels), "dry luma on noisy patch")
+            try check(Data(result[1].dropFirst(pixels)) != frames[1].dropFirst(pixels), "dry chroma on noisy patch")
+        }
+    }
+    let noise = "temporaldenoise=strength=0.75:threshold=24"
+    let detail = "clarity=amount=1.125:peak=22:flip=true"
+    try run(["studio", "-i", "src.y4m", "-live", "[cam]\(noise),\(detail)[out]", "filtered-ref.y4m"])
+    try effect("mtl" + noise + ",mtl" + detail, "filtered.y4m")
+    try check(read("filtered.y4m") == read("filtered-ref.y4m"), "denoise, detail and flip mismatch")
+    print("PASS Metal YUV temporal parity with Blood, partial tiles, scene gates and detail chain")
+}
+
 func testApple() throws {
     var kernel = Array(repeating: "0", count: 135)
     kernel[15] = "512"
@@ -507,11 +549,14 @@ func testTemporalQuality() throws {
         return (Double(sum)/Double(pixels), 10.0 * log10(255.0 * 255.0 / max(mse, 1e-9)))
     }
     let baseline = zip(noisy,levels).map { metrics($0, $1) }
-    for strength in [0,70,100] {
-        let dest = "quiet-\(strength).y4m"
-        let spec = "vtdenoise=strength=\(strength)"
-        let message = try run(["studio","-i","noise.y4m","-vf",spec,dest],optional:true)
-        if message.contains("Unsupported") { return }
+    let presets = [(0, "mtltemporaldenoise=strength=0:threshold=48"),
+                   (70, "mtltemporaldenoise=strength=0.7:threshold=48"),
+                   (100, "mtltemporaldenoise=strength=1:threshold=48"),
+                   (0, "vtdenoise=strength=0"), (70, "vtdenoise=strength=70"), (100, "vtdenoise=strength=100")]
+    for (strength, spec) in presets {
+        let dest = "quiet-\(spec.prefix(3))-\(strength).y4m"
+        let message = try run(["studio","-i","noise.y4m","-vf",spec,dest],optional:spec.hasPrefix("vt"))
+        if message.contains("Unsupported") { continue }
         let processed = try planes(dest,w,h,count:levels.count)
         let stats = zip(processed,levels).map { metrics($0, $1) }
         var gain = 0.0
@@ -614,6 +659,7 @@ func suite() throws {
         try testDefocus()
         try testScaleAndHdr()
         try testLiveCurves()
+        try testMetalHistory()
         try testApple()
         try testTemporalQuality()
         try testVoice()

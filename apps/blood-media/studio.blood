@@ -57,6 +57,10 @@ priv fn studio_render(
                       else { media.core.ColorDescriptor.bt2100_pq() }
     }
     let pixels = limits.check_dimensions(frame.width, frame.height)?
+    if node.kind == .MetalTemporal {
+        // Dense private Metal history uses a u16 for every original YUV code.
+        media.core.check_byte_limit(pixels * 3, limits.max_frame_bytes)?
+    }
     if node.kind == .HdrToSdr {
         let input_bytes = media.video.raw_video_frame_size(frame.width, frame.height, incoming, limits)?
         media.core.check_byte_limit(input_bytes, limits.max_frame_bytes)?
@@ -368,7 +372,7 @@ priv fn studio_cli(args: [str]) -> u8 needs { std.sys.Fs, Studio, Native, std.sy
         std.sys.Stdio.eprintln("blood-media studio -i input.y4m -vf 'vtdenoise=strength=75,vtupscale=percent=150' out.y4m")
         std.sys.Stdio.eprintln("  Use -vf for a linear chain of native effects and single-frame Blood filters.")
         std.sys.Stdio.eprintln("  Start with even progressive limited-range 8-bit YUV420p. Device support varies.")
-        std.sys.Stdio.eprintln("  vtdenoise, visionflow, vtupscale, mtledgescale, vtrotate, saliency, visionstab")
+        std.sys.Stdio.eprintln("  vtdenoise, mtltemporaldenoise, visionflow, vtupscale, mtledgescale, vtrotate, saliency, visionstab")
         std.sys.Stdio.eprintln("  mtlclarity, mtlfir15x9, mtlfilmgrain, person, cigrade=file=look.cube:reload=true, cihistogram")
         std.sys.Stdio.eprintln("  mtlautohdr=transfer=pq:peak=1000:white=203 produces limited-range 10-bit YUV420p.")
         std.sys.Stdio.eprintln("  citonemap=transfer=pq:peak=1000 accepts 10-bit input. Both accept pq or hlg.")

@@ -7,14 +7,20 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+typedef NS_ENUM(uint8_t, BMediaDenoise) {
+    BMediaDenoiseOff,
+    BMediaDenoiseVideoToolbox, // macOS 26 with a supported processor configuration
+    BMediaDenoiseMetal,        // co-sited YUV history in a private Metal buffer
+};
+
 typedef struct {
     uint32_t width, height;
     // Bi-planar 420/422/444 at 8 or 10 bits, either range, or 422/444 at
     // 16 bits in video range. Zero defaults to 8-bit video-range 420v.
     OSType pixelFormat;
-    // Temporal filtering requires macOS 26 and a supported VideoToolbox configuration.
-    BOOL denoise;
+    BMediaDenoise denoise;
     uint8_t strength;    // 0 ... 100
+    uint8_t threshold;   // Metal only, in 8-bit code values. Zero defaults to 24.
     int16_t clarityQ10;  // -1024 ... 4096, or zero for no sharpening
     uint8_t peak;        // Laplacian threshold, zero disables focus peaking
     BOOL flip;

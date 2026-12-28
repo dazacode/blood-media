@@ -10,7 +10,7 @@
 #import "Camera.h"
 #import "Luma.h"
 
-enum { Temporal = 1, Upscale, Rotate, People, Subject, Histogram, Flow, Curves, HdrToSdr, Detail, Convolve, Grain, Edge, SdrToHdr, DepthBlur, PersonBlur };
+enum { Temporal = 1, Upscale, Rotate, People, Subject, Histogram, Flow, Curves, HdrToSdr, Detail, Convolve, Grain, Edge, SdrToHdr, DepthBlur, PersonBlur, MetalTemporal };
 enum { MAX_EFFECTS = 32 };
 static bool analyzes(uint32_t kind) { return kind >= People && kind <= Flow; }
 static const OSType p010 = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
@@ -267,6 +267,10 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
             CVBufferSetAttachment(output, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020,
                                   kCVAttachmentMode_ShouldPropagate);
             return YES;
+        case MetalTemporal:
+            detail = [[BMLuma alloc] initTemporal:amount];
+            output = image(width, height, nv12, nil);
+            return detail && output;
         case Detail:
         case Convolve:
         case Grain:
@@ -331,7 +335,7 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
 - (BOOL)process {
     if (kind == PersonBlur && ![self analyze:NULL count:0]) return NO;
     if (kind == DepthBlur || kind == PersonBlur) return [detail apply:input to:output];
-    if (kind == Detail || kind == Convolve || kind == Grain || kind == Edge || kind == SdrToHdr) return [detail apply:input to:output];
+    if (kind == MetalTemporal || kind == Detail || kind == Convolve || kind == Grain || kind == Edge || kind == SdrToHdr) return [detail apply:input to:output];
     if (kind == HdrToSdr) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         if (@available(macOS 15.0, *)) {
@@ -539,7 +543,9 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
         o.width > 8192 || o.height > 8192 || o.strength > 100 ||
         o.clarityQ10 < -1024 || o.clarityQ10 > 4096) return nil;
     _format = o.pixelFormat ?: nv12;
-    if (!planeCodes(_format).bits) return nil;
+    if (!planeCodes(_format).bits || o.denoise > BMediaDenoiseMetal ||
+        (o.strength && o.denoise == BMediaDenoiseOff) ||
+        (o.threshold && o.denoise != BMediaDenoiseMetal)) return nil;
     _width = o.width;
     _height = o.height;
     if (o.clarityQ10 || o.peak || o.flip) {
@@ -547,7 +553,18 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
         _detail = [[BMLuma alloc] initWithKernel:NO settings:value];
         if (!_detail) return nil;
     }
-    if (o.denoise) {
+    if (o.denoise == BMediaDenoiseMetal) {
+        _temporal = [BMediaEffect new];
+        _temporal->kind = MetalTemporal;
+        uint32_t weight = (o.strength * 256 + 50) / 100;
+        uint32_t settings = weight | ((uint32_t)(o.threshold ?: 24) << 9);
+        _temporal->detail = [[BMLuma alloc] initTemporal:settings];
+        if (!_temporal->detail) return nil;
+        if (_detail) {
+            _temporal->output = image(_width, _height, _format, nil);
+            if (!_temporal->output) return nil;
+        }
+    } else if (o.denoise == BMediaDenoiseVideoToolbox) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
         if (@available(macOS 26.0, *)) {
             _temporal = [BMediaEffect new];
@@ -585,19 +602,28 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
 - (BOOL)render:(CVPixelBufferRef)src into:(CVPixelBufferRef)dst time:(CMTime)pts cut:(BOOL)cut {
     CVBufferRemoveAllAttachments(dst);
     CVBufferPropagateAttachments(src, dst);
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (_temporal) {
-        if (@available(macOS 26.0, *)) {
-            if (cut || _interrupted || (CMTIME_IS_NUMERIC(_last) && CMTimeCompare(pts, _last) <= 0)) {
-                _temporal->previous = nil;
-                _temporal->tick = 0;
-            }
-            if (![_temporal denoise:src to:_detail ? _temporal->output : dst time:pts]) return NO;
-            if (!_detail) return YES;
-            src = _temporal->output;
-        } else return NO;
-    }
+        BOOL reset = cut || _interrupted || (CMTIME_IS_NUMERIC(_last) && CMTimeCompare(pts, _last) <= 0);
+        CVPixelBufferRef filtered = _detail ? _temporal->output : dst;
+        if (_temporal->kind == MetalTemporal) {
+            if (reset) [_temporal->detail clearTemporal];
+            if (![_temporal->detail apply:src to:filtered]) return NO;
+        } else {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+            if (@available(macOS 26.0, *)) {
+                if (reset) {
+                    _temporal->previous = nil;
+                    _temporal->tick = 0;
+                }
+                if (![_temporal denoise:src to:filtered time:pts]) return NO;
+            } else return NO;
+#else
+            return NO;
 #endif
+        }
+        if (!_detail) return YES;
+        src = filtered;
+    }
     return [_detail apply:src to:dst];
 }
 
@@ -643,7 +669,7 @@ static BMediaEffect *lookupEffect(uint64_t id) {
 
 uint64_t bmedia_studio_open(uint32_t kind, uint32_t width, uint32_t height, uint32_t amount) {
     @autoreleasepool {
-        if (kind < Temporal || kind > PersonBlur || !width || !height || ((width | height) & 1) || width > 8192 || height > 8192 ||
+        if (kind < Temporal || kind > MetalTemporal || !width || !height || ((width | height) & 1) || width > 8192 || height > 8192 ||
             (uint64_t)width * height > 33554432) return 0;
         BMediaEffect *s = [BMediaEffect new];
         s->width = width;

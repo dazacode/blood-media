@@ -10,6 +10,7 @@ priv fn studio_small_frame() -> media.core.VideoFrame {
 test "studio front end rejects impossible options before opening processors" {
     let limits = media.core.Limits.default()
     for arg in [
+        "mtltemporaldenoise=threshold=0", "mtltemporaldenoise=strength=1.1", "mtltemporaldenoise=search=1"
         "null=ignored", "vtdenoise=strength=101", "vtupscale=percent=100", "vtupscale=percent=401"
         "visionflow=search=1", "citonemap=peak=900", "citonemap=transfer=pq:transfer=hlg"
         "citonemap=transfer=pq:peak=10001", "mtlclarity=amount=4.1", "mtlfir15x9=taps='1 2'"
@@ -19,6 +20,10 @@ test "studio front end rejects impossible options before opening processors" {
     ] {
         assert (try studio_nodes(arg, limits)).is_err()
     }
+    let spec = "mtltemporaldenoise=strength=0.5:threshold=24,mtlclarity"
+    let gpu = studio_nodes(spec, limits)?
+    assert gpu.len() == 2 && gpu[0].amount == 12416
+    assert studio_can_link(gpu[0].kind) && studio_effect_id(gpu[0].kind)? == 17
     let a = studio_nodes("vtdenoise=strength=45,vtupscale=percent=150,cihistogram", limits)?
     assert a.len() == 3 && a[0].amount == 45 && a[1].amount == 150
     let b = studio_nodes("visionstab=zoom=1.2,visionflow=strength=0.5", limits)?

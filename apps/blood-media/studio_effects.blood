@@ -42,6 +42,7 @@ priv enum StudioKind {
     SdrToHdr
     DepthBlur
     PersonBlur
+    MetalTemporal
     Depth
 }
 
@@ -65,6 +66,7 @@ priv fn studio_effect_id(kind: StudioKind) -> u32 fails { media.core.Error } {
         .SdrToHdr => 14
         .DepthBlur => 15
         .PersonBlur => 16
+        .MetalTemporal => 17
         .Blood | .Depth => fail .InvalidArgument
     }
 }
@@ -106,6 +108,13 @@ priv fn studio_nodes(spec: str, limits: media.core.Limits) -> Vec<StudioNode> fa
             input_count: 1, output_count: 1, input_pad: 0, processed_count: 0, limits: limits.clone()
         } }
         match name {
+            "mtltemporaldenoise" => {
+                let opts = media.filter.parse_temporal_args(args)?
+                if opts.search != 0 { fail .InvalidArgument }
+                node.kind = .MetalTemporal
+                let weight = (opts.strength * 256.0 + 0.5).to_u32()
+                node.amount = weight + (opts.threshold.to_u32() << 9)
+            }
             "vtdenoise" => {
                 node.kind = .Temporal
                 node.amount = studio_number(args, "strength", 75)?
@@ -301,7 +310,7 @@ priv fn studio_mask(
 }
 
 priv fn studio_can_link(kind: StudioKind) -> bool {
-    kind is .Temporal | .Upscale | .Rotate | .Curves | .HdrToSdr | .Detail | .Convolve | .Grain | .Edge | .SdrToHdr
+    kind is .Temporal | .MetalTemporal | .Upscale | .Rotate | .Curves | .HdrToSdr | .Detail | .Convolve | .Grain | .Edge | .SdrToHdr
         | .DepthBlur | .PersonBlur
 }
 

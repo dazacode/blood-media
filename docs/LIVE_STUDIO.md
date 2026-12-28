@@ -44,7 +44,7 @@ pixel format and dimensions. A native request can return `Unsupported`.
 
 | Operation | Portable graph or embedding | macOS host |
 |---|---|---|
-| Temporal denoise | `temporaldenoise=strength=0.65:threshold=24:search=4` | `vtdenoise=strength=75` or `visionflow=strength=0.75:threshold=32` |
+| Temporal denoise | `temporaldenoise=strength=0.65:threshold=24:search=4` | `vtdenoise=strength=75`, `mtltemporaldenoise=strength=0.7:threshold=48` or `visionflow=strength=0.75:threshold=32` |
 | Detail and peaking | `clarity=amount=1.125:peak=22:flip=true` | `mtlclarity` with the same arguments |
 | Convolution and texture | `fir15x9`, `filmgrain` | `mtlfir15x9`, `mtlfilmgrain=strength=43:seed=59` |
 | Expand and compress dynamic range | `autohdr`, `tonemap` | `mtlautohdr=transfer=hlg:peak=1000:white=203`, `citonemap=transfer=pq:peak=1000` |
@@ -57,6 +57,26 @@ pixel format and dimensions. A native request can return `Unsupported`.
 | Shake correction | `stabilize=zoom=1.25:smoothing=0.92:search=12` | `visionstab` with the same parameters |
 | Speech isolation | `speechgate` spectral suppression | `-af voiceisolation=mix=100:hq=true` |
 | Speech EQ and dynamics | `broadcast=presence=3:deess=6` | `-af broadcast` with a BNNS activation on supported Macs |
+
+### Choose a temporal filter
+
+Use the co-sited Metal filter for a short causal path with one filtered frame
+of history. A 16×16 block rejects history when the mean sampled luma change
+reaches `threshold`. Within each accepted block, each Y, U or V sample gives
+less weight to larger changes. The first frame primes history. `strength`
+runs from 0 to 1 and `threshold` runs from 1 to 255 in eight-bit code units.
+The defaults are 0.65 and 24. A larger threshold admits more motion into the
+average and can leave trails.
+
+```sh
+"$B" studio -i camera.y4m -vf 'mtltemporaldenoise=strength=0.7:threshold=48,mtlclarity=amount=0.125:flip=true' preview.y4m
+```
+
+This chain keeps the intermediate Y and UV planes on an IOSurface. Use
+`temporaldenoise` with `search=0` for the scalar reference. For moving
+subjects try `search=4` in the portable graph or `visionflow` in the host.
+`vtdenoise` uses VideoToolbox's own filter and a 0–100 strength scale.
+If the device cannot run a requested effect, the host returns `Unsupported`.
 
 ### Scopes and switching
 
@@ -218,13 +238,20 @@ filter supports that layout. Chroma sample pairs stay together when mirrored.
 For Mac callbacks compile [Camera.h](../apps/blood-media/native/Camera.h)
 with `studio.m` and the host framework list. Supply IOSurface-backed
 bi-planar YUV with monotonically increasing timestamps. The direct Metal
-detail, peaking and flip path accepts these formats.
+temporal, detail, peaking and flip paths accept these formats.
 
 | Chroma | 8-bit video / full | 10-bit video / full | 16-bit video |
 |---|---|---|---|
 | 4:2:0 | `420v` / `420f` | `x420` / `xf20` | — |
 | 4:2:2 | `422v` / `422f` | `x422` / `xf22` | `sv22` |
 | 4:4:4 | `444v` / `444f` | `x444` / `xf44` | `sv44` |
+
+Set `denoise` to `BMediaDenoiseMetal` or `BMediaDenoiseVideoToolbox` and
+`strength` to a percentage. Zero disables mixing. Metal accepts all layouts
+above, with `threshold` in eight-bit codes and zero selecting the default 24.
+VideoToolbox requires a supported format and frame size. Leave `threshold`
+at zero for that path. Both processors discard history at a cut, a timestamp
+rewind or a rendering failure.
 
 The shader uses the actual dimensions of each plane. A flip alone preserves
 headroom and footroom. Match each instance to a fixed source format. A full
@@ -251,7 +278,7 @@ Apple SDK. The host checks availability at build time and at runtime.
 | VideoToolbox rotation and Audio Unit sound isolation | macOS 13 or later |
 | Core Image headroom mapping and high-quality isolation | macOS 15 or later |
 | VideoToolbox temporal denoise and low-latency super-resolution | macOS 26 SDK and runtime with a supported device and configuration |
-| Metal detail, scaling, grain, histogram and HDR | Compatible Metal device and texture formats |
+| Metal temporal denoise, detail, scaling, grain, histogram and HDR | Compatible Metal device and texture formats |
 | OBS AirPlay | Optional macOS 14+ module, OBS SDK and a selected external screen |
 
 The host uses the [VideoToolbox frame processor](https://developer.apple.com/documentation/videotoolbox/vtframeprocessor),
@@ -270,13 +297,23 @@ make -C apps/blood-media/tests hardware
 make -C apps/blood-media/obs test
 ```
 
+To time the camera adapter, run `make -C apps/blood-media/tests bench` on
+a Metal Mac. The burst submits 120 ticks at 3840×2160 per configuration,
+using three repeating IOSurfaces, two submissions in flight, a timeline
+cut and temporal denoise followed by detail and flip. It checks order,
+timestamps and sampled output and reports the median and 95th percentile
+submit-to-completion time. There is no input pacing, device capture,
+display, recording or network in the timing. The result measures processing
+capacity on those buffers. It cannot predict end-to-end camera latency.
+
 The temporal test uses 32 generated 1280×720 frames. Independent triangular
 noise is added to three uniform patches (luma levels 128, 184 and 54). For
 each of frames 4 through 15, it subtracts the input luma PSNR from the
 filtered PSNR, then averages those 12 differences. Both measurements use
 the clean level as the reference with a full-scale code of 255. A dry pass
 must preserve every Y, U and V byte. It also checks mean luma error below
-two codes on each first frame after a cut.
+two codes on each first frame after a cut. Metal runs on every supported
+Mac in this suite. The VideoToolbox cases run when available.
 
 The hardware suite compares GPU results with portable kernels, checks
 timestamp and EOF handling, verifies signal tags, decodes stills and checks

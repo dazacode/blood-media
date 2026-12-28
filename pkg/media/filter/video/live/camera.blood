@@ -139,6 +139,40 @@ priv fn live_translation(cur: Preview, prev: Preview, search: u32) -> BlockMotio
     best
 }
 
+priv fn live_motion_median(histogram: [u64], count: u64, bound: i64) -> i64 {
+    let n = 0u64
+    for i in 0..histogram.len() {
+        n += histogram[i]
+        if n > count / 2 { return i.to_i64() - bound }
+    }
+    0
+}
+
+priv fn live_flow_translation(
+    cur: Preview, prev: Preview, search: u32, flow: [MotionVector], limits: media.core.Limits,
+) -> (BlockMotion, i64, i64) fails { media.core.Error } {
+    let radius = std.num.min(search.to_u64(), (std.num.min(cur.w, cur.h) - 1) / 4)
+    if radius == 0 { return (BlockMotion {}, 0, 0) }
+    let cap = std.num.min(radius * cur.step, 8192u64)
+    let bins = 2 * cap + 1
+    media.core.check_byte_limit(bins * 16, limits.max_frame_bytes)?
+    let hx = Vec.filled(bins, 0u64)
+    let hy = Vec.filled(bins, 0u64)
+    let b = cap.to_i64()
+    for v in flow {
+        let dx = std.num.clamp(-v.dx.to_i64(), -b, b)
+        let dy = std.num.clamp(-v.dy.to_i64(), -b, b)
+        hx[(b + dx).to_u64()] += 1
+        hy[(b + dy).to_u64()] += 1
+    }
+    let x = live_motion_median(hx, flow.len(), b)
+    let y = live_motion_median(hy, flow.len(), b)
+    let rx = std.f64.round(x.to_f64() / cur.step.to_f64()).to_i64()
+    let ry = std.f64.round(y.to_f64() / cur.step.to_f64()).to_i64()
+    let cost = live_global_error(cur, prev, rx, ry, radius)
+    (BlockMotion { dx: rx, dy: ry, error: cost }, x, y)
+}
+
 priv fn live_crop_axis(
     full: u32, extent: f64, shift: f64, align: u8,
 ) -> (u32, u32) fails { media.core.Error } {
@@ -157,6 +191,21 @@ pub fn CameraState.process(
     mut state: CameraState, frame: media.core.VideoFrame, target: Option<Subject>,
     limits: media.core.Limits,
 ) -> media.core.VideoFrame fails { media.core.Error } {
+    state.process_tracked(frame, target, [], limits)?
+}
+
+/// Stabilize a dense external flow sampled at one vector per 16×16 tile.
+/// Vectors point from current to previous pixels. Independent medians
+/// suppress a moving foreground. A high residual resets the crop on cuts.
+/// Empty vectors select the bounded thumbnail search.
+pub fn CameraState.process_tracked(
+    mut state: CameraState, frame: media.core.VideoFrame, target: Option<Subject>,
+    flow: [MotionVector], limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    if !flow.is_empty() {
+        let blocks = ((frame.width.to_u64() + 15) / 16) * ((frame.height.to_u64() + 15) / 16)
+        if state.options.mode != .Stabilize || flow.len() != blocks { fail .InvalidArgument }
+    }
     let lay = live_validate(frame, limits)?
     if frame.interlaced { fail .Unsupported }
     if target is .Some(t) {
@@ -188,12 +237,17 @@ pub fn CameraState.process(
         let span = std.f64.max(box.width * sw / (dw.to_f64() * scale), box.height * sh / (dh.to_f64() * scale))
         if span > 0.0 { zoom = std.f64.max(1.0, std.f64.min(zoom, 0.8 / span)) }
     } else if valid && state.previous is .Some(prev) {
-        let v = live_translation(cur, prev, opts.search)
+        let (v, dx, dy) = if flow.is_empty() {
+            let motion = live_translation(cur, prev, opts.search)
+            (motion, motion.dx * cur.step.to_i64(), motion.dy * cur.step.to_i64())
+        } else {
+            live_flow_translation(cur, prev, opts.search, flow, limits)?
+        }
         if v.error < 640 {
             // Low-pass the camera path, not the pixels. Large pans are
             // allowed through once the crop margin is exhausted.
-            correction_x = (state.x + v.dx.to_f64() * cur.step.to_f64()) * opts.smoothing
-            correction_y = (state.y + v.dy.to_f64() * cur.step.to_f64()) * opts.smoothing
+            correction_x = (state.x + dx.to_f64()) * opts.smoothing
+            correction_y = (state.y + dy.to_f64()) * opts.smoothing
         }
     }
     let cw = scale * dw.to_f64() / zoom

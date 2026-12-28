@@ -1,0 +1,56 @@
+namespace blood_media
+
+priv fn studio_small_frame() -> media.core.VideoFrame {
+    media.core.VideoFrame {
+        width: 2, height: 2, format: .Yuv420p, strides: [2, 1, 1]
+        planes: [[16, 16, 16, 16], [128], [128]], timing: media.core.Timestamp {}, side_data: []
+    }
+}
+
+test "studio front end rejects impossible options before opening processors" {
+    let limits = media.core.Limits.default()
+    for arg in [
+        "null=ignored", "vtdenoise=strength=101", "vtupscale=percent=100", "vtupscale=percent=401"
+        "visionflow=search=1", "citonemap=peak=900", "citonemap=transfer=pq:transfer=hlg"
+        "citonemap=transfer=pq:peak=10001", "mtlclarity=amount=4.1", "mtlfir15x9=taps='1 2'"
+        "cihistogram=foo=1", "depth=source=alpha", "person=source=green", "depth=threshold=0.5"
+        "cigrade=file=a:file=b", "citonemap=transfer=pq:peak=700:peak=900", "cigrade=reload=true", "[in]null[out]", "null;null"
+    ] {
+        assert (try studio_nodes(arg, limits)).is_err()
+    }
+    let a = studio_nodes("vtdenoise=strength=45,vtupscale=percent=150,cihistogram", limits)?
+    assert a.len() == 3 && a[0].amount == 45 && a[1].amount == 150
+    let b = studio_nodes("visionstab=zoom=1.2,visionflow=strength=0.5", limits)?
+    assert b[0].camera.is_some() && b[1].denoiser.is_some()
+    assert (try studio_result_dimensions(a[1], studio_small_frame(), limits)).is_err()
+}
+
+test "studio voice chain validates mix, ordering and unsupported effects" {
+    let limits = media.core.Limits.default()
+    let (model, eq) = studio_voice_options("voiceisolation=mix=30:hq=true,broadcast=presence=3:deess=6", limits)?
+    assert model == .Some((30u32, 1u32)) && eq.is_some()
+    let (none, solo) = studio_voice_options("broadcast", limits)?
+    assert none.is_none() && solo.is_some()
+    for bad in ["voiceisolation=mix=101", "voiceisolation=unknown=1", "broadcast,voiceisolation", "null"] {
+        assert (try studio_voice_options(bad, limits)).is_err()
+    }
+}
+
+test "a synchronized focus map respects stride, polarity and the primary clock" {
+    let limits = media.core.Limits.default()
+    let src = studio_small_frame()
+    let map = media.core.VideoFrame {
+        width: 2, height: 2, format: .Gray8
+        strides: [3], planes: [[0, 255, 99, 150, 51, 99]], timing: media.core.Timestamp {}, side_data: []
+    }
+    let mask = studio_matte(map, src, limits)?
+    assert mask.len() == 4 && mask[0] == 0 && mask[1] == 255 && mask[2] == 150 && mask[3] == 51
+    map.strides[0] = 4
+    assert (try studio_matte(map, src, limits)).is_err()
+    map.strides[0] = 3
+    map.timing.pts = .Some(1)
+    assert (try studio_matte(map, src, limits)).is_err()
+    map.timing = src.timing
+    map.interlaced = true
+    assert (try studio_matte(map, src, limits)).is_err()
+}

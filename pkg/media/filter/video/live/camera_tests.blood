@@ -162,3 +162,24 @@ test "fuzz live ROI, portrait matte and tiny tracking windows" (_seed: u64, mut 
     let _ = st.process(src, .None, lim)?
     let _ = st.process(src, .None, lim)?
 }
+
+test "stabilization accepts reverse motion, ignores foreground outliers and discards an invalid grid" {
+    let lim = media.core.Limits.strict()
+    let cam = CameraState.new(CameraOptions { mode: .Stabilize, smoothing: 0.8 })?
+    let a = live_gray(64, 32, 90, 0)
+    let b = live_gray(64, 32, 90, 1)
+    let flow = Vec.filled(8, MotionVector { dx: -4, dy: 0 })
+    flow[0].dx = -32768
+    flow[5].dy = 32767
+    let _ = cam.process_tracked(a, .None, flow, lim)?
+    assert (try cam.process_tracked(b, .None, flow[0..7], lim)).is_err()
+    let out = cam.process_tracked(b, .None, flow, lim)?
+    assert cam.x > 3.0 && cam.x < 3.3 && cam.y == 0.0
+    assert out.width == a.width && out.timing == b.timing && out.side_data[0].tag == "cc"
+    cam.reset()
+    let _ = cam.process_tracked(b, .None, flow, lim)?
+    assert cam.x == 0.0
+    let scene = live_gray(64, 32, 220, 2)
+    let _ = cam.process_tracked(scene, .None, flow, lim)?
+    assert cam.x == 0.0 && cam.y == 0.0
+}

@@ -46,9 +46,45 @@ priv fn studio_orient(args: [media.filter.Arg]) -> u32 fails { media.core.Error 
     }
 }
 
+@derive(Copy, Eq, Show)
+priv enum StudioKind {
+    Blood
+    Temporal
+    Upscale
+    Rotate
+    People
+    Subject
+    Histogram
+    Flow
+    Curves
+    HdrToSdr
+    Detail
+    Convolve
+    Depth
+}
+
+// Wire values shared with the effect enumeration in native/studio.m.
+// Blood graph nodes and external mattes never open an Apple session.
+priv fn studio_effect_id(kind: StudioKind) -> u32 fails { media.core.Error } {
+    match kind {
+        .Temporal => 1
+        .Upscale => 2
+        .Rotate => 3
+        .People => 4
+        .Subject => 5
+        .Histogram => 6
+        .Flow => 7
+        .Curves => 8
+        .HdrToSdr => 9
+        .Detail => 10
+        .Convolve => 11
+        .Blood | .Depth => fail .InvalidArgument
+    }
+}
+
 priv struct StudioNode {
     priv context: media.filter.NodeContext
-    priv kind: u32 = 0
+    priv kind: StudioKind = .Blood
     priv amount: u32 = 0
     priv id: u64 = 0
     priv width: u32 = 0
@@ -73,6 +109,13 @@ priv fn studio_specs(spec: str, limits: media.core.Limits) -> Vec<media.filter.S
     std.mem.replace(mut graph.chains[0].filters, [])
 }
 
+priv fn studio_external_mask_args(args: [media.filter.Arg]) fails { media.core.Error } {
+    // Source and key thresholds only select the portable green/alpha matte.
+    for arg in args {
+        if arg.key != .Some("mode") && arg.key != .Some("radius") { fail .InvalidArgument }
+    }
+}
+
 priv fn studio_nodes(spec: str, limits: media.core.Limits) -> Vec<StudioNode> fails { media.core.Error } {
     let specs = studio_specs(spec, limits)?
     let nodes: Vec<StudioNode> = []
@@ -85,23 +128,26 @@ priv fn studio_nodes(spec: str, limits: media.core.Limits) -> Vec<StudioNode> fa
         } }
         match name {
             "vtdenoise" => {
-                node.kind = 1
+                node.kind = .Temporal
                 node.amount = studio_number(args, "strength", 75)?
                 if node.amount > 100 { fail .InvalidArgument }
             }
             "vtupscale" => {
-                node.kind = 2
+                node.kind = .Upscale
                 node.amount = studio_number(args, "percent", 150)?
                 if node.amount <= 100 { fail .InvalidArgument }
             }
             "citonemap" => {
-                node.kind = 9
+                node.kind = .HdrToSdr
                 let peak = 1000u32
+                let specified = false
                 let hlg = false
                 let transfer = false
                 for arg in args {
                     match arg.key {
                         .Some("peak") => {
+                            if specified { fail .InvalidArgument }
+                            specified = true
                             let n = parse_u64_arg(arg.value)?
                             if n < 100 || n > 10000 { fail .InvalidArgument }
                             peak = n.to_u32()
@@ -118,39 +164,53 @@ priv fn studio_nodes(spec: str, limits: media.core.Limits) -> Vec<StudioNode> fa
                 node.amount = peak + (if hlg { 65536u32 } else { 0u32 })
             }
             "mtlclarity" => {
-                node.kind = 10
+                node.kind = .Detail
                 let value = media.filter.parse_clarity_args(args)?
                 let gain = (std.f64.round(value.amount * 1024.0) + 1024.0).to_u32()
                 node.amount = gain + (value.peak.to_u32() << 14) + (if value.flip { 4194304u32 } else { 0u32 })
             }
             "mtlfir15x9" => {
-                node.kind = 11
+                node.kind = .Convolve
                 let fir = media.filter.parse_fir15x9_args(args, limits)?
                 node.taps = fir.coefficients().to_vec()
             }
             "vtrotate" => {
-                node.kind = 3
+                node.kind = .Rotate
                 node.amount = studio_orient(args)?
             }
+            "depth" => {
+                node.kind = .Depth
+                node.portrait = media.filter.parse_portrait_args(args)?
+                studio_external_mask_args(args)?
+            }
             "person" => {
-                node.kind = 4
+                studio_external_mask_args(args)?
+                node.kind = .People
                 node.portrait = media.filter.parse_portrait_args(args)?
             }
             "saliency" => {
-                node.kind = 5
+                node.kind = .Subject
                 node.camera = .Some(media.filter.CameraState.new(media.filter.parse_camera_args(args, .Follow)?)?)
             }
+            "visionstab" => {
+                node.kind = .Flow
+                let opts = media.filter.parse_camera_args(args, .Stabilize)?
+                node.camera = .Some(media.filter.CameraState.new(opts)?)
+            }
             "visionflow" => {
-                node.kind = 7
+                node.kind = .Flow
                 let opts = media.filter.parse_temporal_args(args)?
                 if opts.search != 0 { fail .InvalidArgument }
                 node.denoiser = .Some(media.filter.TemporalState.new(opts)?)
             }
             "cigrade" => {
-                node.kind = 8
+                node.kind = .Curves
                 for arg in args {
                     match arg.key {
-                        .Some("file") | .None => node.cube_path = arg.value.clone()
+                        .Some("file") | .None => {
+                            if !node.cube_path.is_empty() || arg.value.is_empty() { fail .InvalidArgument }
+                            node.cube_path = arg.value.clone()
+                        }
                         .Some("reload") => node.reload = media.filter.parse_bool(arg.value)?
                         _ => fail .InvalidArgument
                     }
@@ -158,10 +218,11 @@ priv fn studio_nodes(spec: str, limits: media.core.Limits) -> Vec<StudioNode> fa
                 if node.cube_path.is_empty() { fail .InvalidArgument }
             }
             "cihistogram" => {
-                node.kind = 6
+                node.kind = .Histogram
                 if !args.is_empty() { fail .InvalidArgument }
             }
-            _ if name == "null" || media.filter.is_realtime_video(name) => {}
+            "null" => { if !args.is_empty() { fail .InvalidArgument } }
+            _ if media.filter.is_realtime_video(name) => {}
             _ => fail .Unsupported
         }
         nodes.push(move node)
@@ -188,8 +249,8 @@ priv fn studio_result_dimensions(
 ) -> (u32, u32) fails { media.core.Error } {
     let w = frame.width
     let h = frame.height
-    if node.kind == 3 && node.amount >= 4 { return (h, w) }
-    if node.kind != 2 { return (w, h) }
+    if node.kind == .Rotate && node.amount >= 4 { return (h, w) }
+    if node.kind != .Upscale { return (w, h) }
     let x = w.to_u64() * node.amount.to_u64()
     let y = h.to_u64() * node.amount.to_u64()
     if x % 200 != 0 || y % 200 != 0 || x / 100 > std.u32.MAX.to_u64() || y / 100 > std.u32.MAX.to_u64() {
@@ -224,16 +285,32 @@ priv fn studio_grade(mut node: StudioNode, limits: media.core.Limits)
     node.cube_data = move src
 }
 
-priv fn studio_can_link(kind: u32) -> bool { kind is 1 | 2 | 3 | 8 | 9 | 10 | 11 }
+priv fn studio_mask(
+    frame: media.core.VideoFrame, mask: [u8], options: media.filter.PortraitOptions, limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    let composite = media.filter.apply_portrait_mask(frame, mask, options, limits)?
+    if options.mode == .Cutout {
+        // Y4M can carry the person matte in the 444alpha extension.
+        return media.filter.apply_format(composite, .Yuva444p, limits)?
+    }
+    if options.mode == .Heatmap {
+        return media.filter.apply_format(composite, .Yuv444p, limits)?
+    }
+    return move composite
+}
+
+priv fn studio_can_link(kind: StudioKind) -> bool {
+    kind is .Temporal | .Upscale | .Rotate | .Curves | .HdrToSdr | .Detail | .Convolve
+}
 
 priv fn studio_render(
     mut node: StudioNode, move frame: media.core.VideoFrame, limits: media.core.Limits,
     upstream: u64, keep_native: bool,
 ) -> media.core.VideoFrame needs { Studio, std.sys.Fs, std.sys.Stdio } fails { media.core.Error } {
-    let incoming = if node.kind == 9 { media.core.PixelFormat.Yuv420p10Le } else { media.core.PixelFormat.Yuv420p }
+    let incoming = if node.kind == .HdrToSdr { media.core.PixelFormat.Yuv420p10Le } else { media.core.PixelFormat.Yuv420p }
     if frame.format != incoming || frame.planes.len() != 3 || frame.strides.len() != 3 ||
        frame.interlaced || frame.color.range == .Full { fail .Unsupported }
-    if node.kind == 9 {
+    if node.kind == .HdrToSdr {
         let source = if node.amount >= 65536 { media.core.ColorDescriptor.bt2100_hlg() }
                      else { media.core.ColorDescriptor.bt2100_pq() }
         if frame.color.transfer != .Unspecified && frame.color.transfer != source.transfer { fail .InvalidArgument }
@@ -241,7 +318,7 @@ priv fn studio_render(
         frame.color = media.core.ColorDescriptor.bt709()
     }
     let pixels = limits.check_dimensions(frame.width, frame.height)?
-    if node.kind == 9 {
+    if node.kind == .HdrToSdr {
         let input_bytes = media.video.raw_video_frame_size(frame.width, frame.height, incoming, limits)?
         media.core.check_byte_limit(input_bytes, limits.max_frame_bytes)?
     }
@@ -249,14 +326,14 @@ priv fn studio_render(
     let bytes = media.video.raw_video_frame_size(w, h, .Yuv420p, limits)?
     media.core.check_byte_limit(bytes, limits.max_output_bytes)?
     if node.id == 0 {
-        node.id = Studio.open(node.kind, frame.width, frame.height, node.amount)
+        node.id = Studio.open(studio_effect_id(node.kind)?, frame.width, frame.height, node.amount)
         if node.id == 0 { fail .Unsupported }
-        if node.kind == 11 && Studio.taps(node.id, node.taps) == 0 { fail .Unsupported }
+        if node.kind == .Convolve && Studio.taps(node.id, node.taps) == 0 { fail .Unsupported }
         node.width = frame.width
         node.height = frame.height
     }
     if node.width != frame.width || node.height != frame.height { fail .InvalidArgument }
-    if node.kind == 8 {
+    if node.kind == .Curves {
         try { studio_grade(mut node, limits)? } catch {
             e => {
                 if node.cube_data.is_empty() { fail e }
@@ -269,9 +346,9 @@ priv fn studio_render(
     } else if Studio.submit(node.id, frame.planes[0], frame.planes[1], frame.planes[2], frame.strides) == 0 {
         fail .Unsupported
     }
-    if node.kind >= 4 && node.kind <= 7 {
-        let count: u64 = if node.kind == 4 { pixels } else if node.kind == 5 { 8 }
-            else if node.kind == 7 { (frame.width.to_u64() + 15) / 16 * ((frame.height.to_u64() + 15) / 16) * 4 }
+    if node.kind is .People | .Subject | .Histogram | .Flow {
+        let count: u64 = if node.kind == .People { pixels } else if node.kind == .Subject { 8 }
+            else if node.kind == .Flow { (frame.width.to_u64() + 15) / 16 * ((frame.height.to_u64() + 15) / 16) * 4 }
             else { 1536 }
         media.core.check_byte_limit(count, limits.max_frame_bytes)?
         let data = Vec.zeroed_u8(count)
@@ -280,7 +357,7 @@ priv fn studio_render(
         if Studio.copy(node.id, mut data.view_of_mut(), mut empty.view_of_mut(), mut empty2.view_of_mut()) == 0 {
             fail .Unsupported
         }
-        if node.kind == 7 {
+        if node.kind == .Flow {
             let field: Vec<media.filter.MotionVector> = Vec.with_capacity(count / 4)
             for i in 0..(count / 4) {
                 let x = std.bytes.load_u16_le(data, i * 4).to_u32()
@@ -289,23 +366,21 @@ priv fn studio_render(
                 let dy = if y >= 32768 { y.to_i64() - 65536 } else { y.to_i64() }
                 field.push(media.filter.MotionVector { dx: dx.to_i16(), dy: dy.to_i16() })
             }
+            if node.camera.is_some() {
+                let .Some(camera) = std.mem.replace(mut node.camera, .None) else { fail .InvalidArgument }
+                let out = camera.process_tracked(frame, .None, field, limits)?
+                node.camera = .Some(move camera)
+                return move out
+            }
             let .Some(state) = std.mem.replace(mut node.denoiser, .None) else { fail .InvalidArgument }
             let out = state.process_flow(move frame, field, limits)?
             node.denoiser = .Some(move state)
             return move out
         }
-        if node.kind == 4 {
-            let composite = media.filter.apply_portrait_mask(frame, data, node.portrait, limits)?
-            if node.portrait.mode == .Cutout {
-                // Y4M can carry the person matte in the 444alpha extension.
-                return media.filter.apply_format(composite, .Yuva444p, limits)?
-            }
-            if node.portrait.mode == .Heatmap {
-                return media.filter.apply_format(composite, .Yuv444p, limits)?
-            }
-            return move composite
+        if node.kind == .People {
+            return studio_mask(frame, data, node.portrait, limits)?
         }
-        if node.kind == 5 {
+        if node.kind == .Subject {
             let .Some(cam) = std.mem.replace(mut node.camera, .None) else { fail .InvalidArgument }
             let out = cam.process(frame, studio_target(data), limits)?
             node.camera = .Some(move cam)
@@ -314,7 +389,7 @@ priv fn studio_render(
         frame.side_data.push(media.core.SideData { kind: .Opaque, tag: "blood-media.scope.rgb128.le32", data: move data })
         return move frame
     }
-    if node.kind == 3 && node.amount >= 4 && frame.sample_aspect_ratio.is_positive() {
+    if node.kind == .Rotate && node.amount >= 4 && frame.sample_aspect_ratio.is_positive() {
         frame.sample_aspect_ratio = frame.sample_aspect_ratio.invert()?
     }
     frame.width = w
@@ -335,20 +410,26 @@ priv fn studio_render(
 
 priv fn studio_tick(
     mut nodes: Vec<StudioNode>, mut handler: media.filter.StandardHandler,
-    move frame: media.core.VideoFrame, limits: media.core.Limits,
+    move frame: media.core.VideoFrame, move depth: Option<media.core.VideoFrame>, limits: media.core.Limits,
 ) -> media.core.VideoFrame needs { Studio, std.sys.Stdio, std.sys.Fs } fails { media.core.Error } {
     let upstream = 0u64
     for i in 0..nodes.len() {
         let name = nodes[i].context.filter_name
         if name == "null" { continue }
-        if nodes[i].kind == 0 {
+        if nodes[i].kind == .Depth {
+            let .Some(map) = std.mem.replace(mut depth, .None) else { fail .InvalidArgument }
+            let mask = studio_matte(map, frame, limits)?
+            frame = studio_mask(frame, mask, nodes[i].portrait, limits)?
+            continue
+        }
+        if nodes[i].kind == .Blood {
             let step = media.filter.Handler.process(mut handler, nodes[i].context, .Video(move frame))?
             if step.finish || step.frames.len() != 1 { fail .Unsupported }
             let .Some(item) = step.frames.try_remove(0) else { fail .Unsupported }
             let .Video(vf) = move item.frame else { fail .InvalidArgument }
             frame = move vf
         } else {
-            let link = studio_can_link(nodes[i].kind) && i + 1 < nodes.len() && nodes[i + 1].kind != 9 &&
+            let link = studio_can_link(nodes[i].kind) && i + 1 < nodes.len() && nodes[i + 1].kind != .HdrToSdr &&
                 studio_can_link(nodes[i + 1].kind)
             frame = try { studio_render(mut nodes[i], move frame, limits, upstream, link)? } catch {
                 e => {
@@ -392,15 +473,20 @@ priv fn studio_report(mut frame: media.core.VideoFrame, tick: u64)
 }
 
 priv fn studio_video(spec: str, interval: u64, prefix: str, limits: media.core.Limits) -> u64
-    needs { media.io.Source, media.io.Sink, Studio, Native, std.sys.Stdio, std.sys.Fs } fails { media.core.Error } {
+    needs { Standby, media.io.Source, media.io.Sink, Studio, Native, std.sys.Stdio, std.sys.Fs } fails { media.core.Error } {
     let nodes = studio_nodes(spec, limits)?
     defer studio_close(nodes)
+    let depth = Standby.format()
+    let consumers = 0u64
+    for node in nodes { if node.kind == .Depth { consumers += 1 } }
+    if consumers != (if depth.is_some() { 1u64 } else { 0u64 }) { fail .InvalidArgument }
     let snaps = Snapshots { interval, prefix: prefix.clone() }
     defer studio_close_snapshots(snaps)
     let demux = media.container.AnyStreamDemuxer.open_as(.Y4m, media.container.DemuxOptions { limits: limits.clone() })?
     let info = demux.info().to_owned()
     if info.streams.len() != 1 { fail .InvalidArgument }
     let .Video(params) = info.streams[0].params else { fail .InvalidArgument }
+    if depth is .Some(d) && (d.format != .Gray8 || d.frame_rate != params.frame_rate) { fail .InvalidArgument }
     let layout = media.video.raw_video_plane_layout(params.width, params.height, params.format, limits)?
     let sizes: Vec<u64> = []
     let strides: Vec<u64> = []
@@ -415,7 +501,9 @@ priv fn studio_video(spec: str, interval: u64, prefix: str, limits: media.core.L
     let count: u64 = 0
     let result = media.core.VideoParams {}
     while demux.read_y4m_frame(sizes, strides)? is .Some(src) {
-        let frame = studio_tick(mut nodes, mut handler, move src, limits)?
+        let matte = Standby.read()?
+        if depth.is_some() && matte.is_none() { fail .Truncated }
+        let frame = studio_tick(mut nodes, mut handler, move src, move matte, limits)?
         studio_report(mut frame, count)?
         if interval != 0 {
             studio_snapshot_enqueue(mut snaps, frame, count, limits)?
@@ -437,6 +525,7 @@ priv fn studio_video(spec: str, interval: u64, prefix: str, limits: media.core.L
         count += 1
     }
     if count == 0 { fail .Truncated }
+    if Standby.read()?.is_some() { fail .InvalidArgument }
     if interval != 0 {
         while snaps.written < snaps.submitted { studio_snapshot_finish_one(mut snaps, limits)? }
     } else { mux.write_trailer()? }
@@ -576,13 +665,25 @@ priv fn studio_audio(spec: str, limits: media.core.Limits) -> u64
 
 priv fn studio_files(args: [str]) -> u64
     needs { std.sys.Fs, Studio, Native, std.sys.Stdio } fails { media.core.Error } {
+    if args.len() == 8 && args[1] == "-i" && args[3] == "-depth" && args[5] == "-vf" {
+        if args[2].is_empty() || args[4].is_empty() || args[7].is_empty() { fail .InvalidArgument }
+        let limits = media.core.Limits.default()
+        let _ = studio_nodes(args[6], limits)?
+        provide { media.io.fs.Source.File(args[4]) } {
+            provide { Standby.Camera(limits) } {
+                provide { media.io.fs.Source.File(args[2]), media.io.fs.Sink.Exclusive(args[7], .None) } {
+                    return studio_video(args[6], 0, "", limits)?
+                }
+            }
+        }
+    }
     if args.len() >= 6 && (args[3] == "-live" || args[3] == "-i") {
         return studio_run_program(args, media.core.Limits.default())?
     }
     if args.len() == 8 && args[1] == "-i" && args[3] == "-vf" && args[5] == "-snapshots" {
         let interval = parse_u64_arg(args[6])?
         if interval == 0 || args[2].is_empty() || args[7].is_empty() { fail .InvalidArgument }
-        provide { media.io.fs.Source.File(args[2]), media.io.Sink.Memory(.None) } {
+        provide { Standby.Off, media.io.fs.Source.File(args[2]), media.io.Sink.Memory(.None) } {
             return studio_video(args[4], interval, args[7], media.core.Limits.default())?
         }
     }
@@ -596,7 +697,7 @@ priv fn studio_files(args: [str]) -> u64
         std.sys.Stdio.eprintln("studio refuses to overwrite an existing file")
         fail .InvalidArgument
     }
-    provide { media.io.fs.Source.File(args[2]) } {
+    provide { Standby.Off, media.io.fs.Source.File(args[2]) } {
         provide { media.io.fs.Sink.Exclusive(args[5], .None) } {
             if args[3] == "-vf" { studio_video(args[4], 0, "", limits)? }
             else { studio_audio(args[4], limits)? }
@@ -607,12 +708,13 @@ priv fn studio_files(args: [str]) -> u64
 priv fn studio_cli(args: [str]) -> u8 needs { std.sys.Fs, Studio, Native, std.sys.Stdio } {
     if args.len() == 1 || (args.len() == 2 && args[1] == "--help") {
         std.sys.Stdio.eprintln("blood-media studio -i input.y4m -vf 'vtdenoise=strength=75,vtupscale=percent=150' out.y4m")
-        std.sys.Stdio.eprintln("  vtdenoise, visionflow, vtupscale, vtrotate, person, saliency, cigrade, cihistogram and single-frame Blood filters")
+        std.sys.Stdio.eprintln("  vtdenoise, visionflow, vtupscale, vtrotate, person, saliency, cigrade, cihistogram, visionstab and single-frame Blood filters")
         std.sys.Stdio.eprintln("  mtlclarity, mtlfir15x9, citonemap=transfer=pq|hlg:peak=1000 (10-bit YUV420p input)")
         std.sys.Stdio.eprintln("  Native video uses even progressive limited-range YUV420p, 8-bit unless the effect specifies 10-bit")
         std.sys.Stdio.eprintln("blood-media studio -i input.y4m -vf 'null' -snapshots 30 shot")
         std.sys.Stdio.eprintln("  Write shot-0.jpg, shot-30.jpg, ... through two hardware JPEG sessions")
-        std.sys.Stdio.eprintln("blood-media studio -i camera.y4m -i backup.y4m -live '[cam][aux]autoswitch=on=dark:hold=2[out]' -delay 2 program.y4m")
+        std.sys.Stdio.eprintln("blood-media studio -i camera.y4m -depth mask.y4m -vf 'depth=mode=blur:radius=12' out.y4m")
+        studio_program_help()
         std.sys.Stdio.eprintln("blood-media studio -i input.wav -af 'voiceisolation=mix=100:hq=true,broadcast=presence=3:deess=6' out.wav")
         std.sys.Stdio.eprintln("  Signed 16-bit PCM WAV, mono or stereo. Processor support depends on the device and OS.")
         return 0
@@ -628,4 +730,27 @@ priv fn studio_cli(args: [str]) -> u8 needs { std.sys.Fs, Studio, Native, std.sy
             1
         }
     }
+}
+
+/// A synchronized mono Y4M stream is a normalized focus confidence map.
+/// 255 is fully in focus, 0 is background. Never infer physical meters.
+priv fn studio_matte(
+    map: media.core.VideoFrame, src: media.core.VideoFrame, limits: media.core.Limits,
+) -> Vec<u8> fails { media.core.Error } {
+    let n = limits.check_dimensions(src.width, src.height)?
+    if src.width != map.width || src.height != map.height || map.format != .Gray8 ||
+       map.interlaced || map.strides.len() != 1 || map.planes.len() != 1 ||
+       map.strides[0] < map.width.to_u64() || map.planes[0].len() / map.height.to_u64() < map.strides[0] {
+        fail .InvalidArgument
+    }
+    if map.timing.pts != src.timing.pts || map.timing.time_base != src.timing.time_base { fail .InvalidArgument }
+    if !map.side_data.is_empty() { fail .Unsupported }
+    media.core.check_byte_limit(n, limits.max_frame_bytes)?
+    if map.strides[0] == map.width.to_u64() && map.planes[0].len() == n { return map.planes[0].clone() }
+    let packed = Vec.zeroed_u8(n)
+    let w = src.width.to_u64()
+    for y in 0u64..src.height.to_u64() {
+        for x in 0u64..w { packed[y * w + x] = map.planes[0][y * map.strides[0] + x] }
+    }
+    move packed
 }

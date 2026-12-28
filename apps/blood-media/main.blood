@@ -91,6 +91,15 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.task
     }
     let cmd = args[head_idx]
     let rest: [str] = args[head_idx + 1..args.len()]
+    if cmd == "studio" {
+        if rest.is_empty() || (rest.len() == 1 && rest[0] == "--help") {
+            studio_program_help()
+            return 0
+        }
+        let n = studio_run_program(args[head_idx..args.len()], media.core.Limits.default())?
+        std.sys.Stdio.eprintln("studio processed $n frames")
+        return 0
+    }
     if cmd == "docs" { return cmd_docs(rest, false)? }
     if cmd == "agent" {
         return cmd_agent(rest)?
@@ -292,6 +301,8 @@ priv fn print_help() needs { std.sys.Stdio } fails { media.core.Error } {
           summary                                Show live registered vs implemented counts
           formats [--implemented]                List container formats
           codecs [kind] [--implemented]          List codecs (kind: video|audio|image|subtitle)
+          studio -i FILE -live GRAPH [-delay N] OUT
+                                                 Process one or two Y4M inputs and drain delayed frames
           filters [--implemented]                List audio/video/HDR/spatial filters
           bsfs [--implemented]                   List bitstream filters
           hwaccels [--target <os>] [--all] [--implemented] [--json]

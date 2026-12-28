@@ -7,6 +7,7 @@
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #include <pthread.h>
 #include <math.h>
+#import "Camera.h"
 #import "Luma.h"
 
 enum { Temporal = 1, Upscale, Rotate, People, Subject, Histogram, Flow, Curves, HdrToSdr, Detail, Convolve };
@@ -161,6 +162,29 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
     if (w * 100 != width * amount || h * 100 != height * amount || ((w | h) & 1)) return NO;
     output = image(w, h, nv12, cfg.destinationPixelBufferAttributes);
     return output && [processor startSessionWithConfiguration:cfg error:nil];
+}
+
+- (BOOL)denoise:(CVPixelBufferRef)frame to:(CVPixelBufferRef)result time:(CMTime)pts API_AVAILABLE(macos(26.0)) {
+    if (VTPixelTransferSessionTransferImage(transfer, frame, source)) return NO;
+    VTFrameProcessorFrame *src = [[VTFrameProcessorFrame alloc] initWithBuffer:source presentationTimeStamp:pts];
+    if (!src) return NO;
+    if (previous) {
+        VTFrameProcessorFrame *out = [[VTFrameProcessorFrame alloc] initWithBuffer:destination presentationTimeStamp:pts];
+        if (!out) return NO;
+        VTTemporalNoiseFilterParameters *params = [[VTTemporalNoiseFilterParameters alloc]
+            initWithSourceFrame:src nextFrames:@[] previousFrames:@[previous] destinationFrame:out
+            filterStrength:amount / 100.0f hasDiscontinuity:(tick == 1)];
+        if (!params || ![processor processWithParameters:params error:NULL] ||
+            VTPixelTransferSessionTransferImage(transfer, destination, result)) return NO;
+    } else if (VTPixelTransferSessionTransferImage(transfer, frame, result)) return NO;
+    // The first tick primes history. Retain exactly one unfiltered
+    // reference, avoiding both a future-frame wait and feedback.
+    previous = src;
+    CVPixelBufferRef saved = reference;
+    reference = source;
+    source = saved;
+    tick++;
+    return YES;
 }
 #endif
 
@@ -317,28 +341,7 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (@available(macOS 26.0, *)) {
         CMTime pts = CMTimeMake(tick, 30);
-        if (kind == Temporal) {
-            if (VTPixelTransferSessionTransferImage(transfer, input, source)) return NO;
-            VTFrameProcessorFrame *src = [[VTFrameProcessorFrame alloc] initWithBuffer:source presentationTimeStamp:pts];
-            if (!src) return NO;
-            if (previous) {
-                VTFrameProcessorFrame *out = [[VTFrameProcessorFrame alloc] initWithBuffer:destination presentationTimeStamp:pts];
-                if (!out) return NO;
-                VTTemporalNoiseFilterParameters *params = [[VTTemporalNoiseFilterParameters alloc]
-                    initWithSourceFrame:src nextFrames:@[] previousFrames:@[previous] destinationFrame:out
-                    filterStrength:amount / 100.0f hasDiscontinuity:(tick == 1)];
-                if (!params || ![processor processWithParameters:params error:NULL] ||
-                    VTPixelTransferSessionTransferImage(transfer, destination, output)) return NO;
-            } else if (VTPixelTransferSessionTransferImage(transfer, input, output)) return NO;
-            // The first tick primes history. Retain exactly one unfiltered
-            // reference, avoiding both a future-frame wait and feedback.
-            previous = src;
-            CVPixelBufferRef saved = reference;
-            reference = source;
-            source = saved;
-            tick++;
-            return YES;
-        }
+        if (kind == Temporal) return [self denoise:input to:output time:pts];
         if (kind == Upscale) {
             VTFrameProcessorFrame *src = [[VTFrameProcessorFrame alloc] initWithBuffer:input presentationTimeStamp:pts];
             VTFrameProcessorFrame *dst = [[VTFrameProcessorFrame alloc] initWithBuffer:output presentationTimeStamp:pts];
@@ -361,13 +364,17 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
             if (tick == 0) {
                 memset(bytes, 0, count);
             } else {
-                // Vision's vectors run from the targeted image to the
-                // handler image. Here the target is the current tick.
+                // A MotionVector points from this tick to the previous
+                // image. Vision takes the destination in the request.
                 VNGenerateOpticalFlowRequest *flow = [[VNGenerateOpticalFlowRequest alloc]
-                    initWithTargetedCVPixelBuffer:input options:@{}];
+                    initWithTargetedCVPixelBuffer:lastInput options:@{}];
+                // Revision 1 reports displacements in source pixels. The
+                // low-accuracy revision 2 field can be in pyramid units
+                // even when the output buffer has full image dimensions.
+                flow.revision = VNGenerateOpticalFlowRequestRevision1;
                 flow.computationAccuracy = VNGenerateOpticalFlowRequestComputationAccuracyLow;
                 flow.outputPixelFormat = kCVPixelFormatType_TwoComponent32Float;
-                VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCVPixelBuffer:lastInput options:@{}];
+                VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCVPixelBuffer:input options:@{}];
                 if (![handler performRequests:@[flow] error:NULL]) return NO;
                 CVPixelBufferRef field = [(VNPixelBufferObservation *)flow.results.firstObject pixelBuffer];
                 if (!field || CVPixelBufferGetPixelFormatType(field) != kCVPixelFormatType_TwoComponent32Float ||
@@ -464,6 +471,111 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
         }
     }
     return NO;
+}
+@end
+
+// AVCapture supplies an IOSurface. Keep the producer and GPU work on
+// different queues, with a hard cap on both pending ticks and retained output.
+@implementation BMediaCamera {
+    BMediaEffect *_temporal;
+    BMLuma *_detail;
+    dispatch_queue_t _queue;
+    dispatch_semaphore_t _capacity;
+    CVPixelBufferPoolRef _pool;
+    NSDictionary *_limit;
+    uint32_t _width, _height;
+    CMTime _last;
+    BOOL _interrupted;
+}
+
+- (instancetype)initWithOptions:(BMediaCameraOptions)o {
+    self = [super init];
+    if (!self || !o.width || !o.height || ((o.width | o.height) & 1) ||
+        o.width > 8192 || o.height > 8192 || o.strength > 100 ||
+        o.clarityQ10 < -1024 || o.clarityQ10 > 4096) return nil;
+    _width = o.width;
+    _height = o.height;
+    if (o.clarityQ10 || o.peak || o.flip) {
+        uint32_t value = (o.clarityQ10 + 1024) | (o.peak << 14) | (o.flip ? 1u << 22 : 0);
+        _detail = [[BMLuma alloc] initWithKernel:NO settings:value];
+        if (!_detail) return nil;
+    }
+    if (o.denoise) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+        if (@available(macOS 26.0, *)) {
+            _temporal = [BMediaEffect new];
+            _temporal->kind = Temporal;
+            _temporal->width = _width;
+            _temporal->height = _height;
+            _temporal->amount = o.strength;
+            if (![_temporal configureProcessor]) return nil;
+        } else return nil;
+#else
+        return nil;
+#endif
+    }
+    if (!_detail && !_temporal) return nil;
+    _queue = dispatch_queue_create("media.blood.camera", DISPATCH_QUEUE_SERIAL);
+    _capacity = dispatch_semaphore_create(3);
+    _limit = @{(id)kCVPixelBufferPoolAllocationThresholdKey:@6};
+    NSDictionary *attr = @{
+        (id)kCVPixelBufferWidthKey:@(_width), (id)kCVPixelBufferHeightKey:@(_height),
+        (id)kCVPixelBufferPixelFormatTypeKey:@(nv12),
+        (id)kCVPixelBufferMetalCompatibilityKey:@YES, (id)kCVPixelBufferIOSurfacePropertiesKey:@{}
+    };
+    if (!_queue || !_capacity ||
+        CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)attr, &_pool) != kCVReturnSuccess)
+        return nil;
+    _last = kCMTimeInvalid;
+    return self;
+}
+
+- (void)dealloc {
+    if (_pool) CVPixelBufferPoolRelease(_pool);
+}
+
+- (BOOL)render:(CVPixelBufferRef)src into:(CVPixelBufferRef)dst time:(CMTime)pts cut:(BOOL)cut {
+    CVBufferRemoveAllAttachments(dst);
+    CVBufferPropagateAttachments(src, dst);
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (_temporal) {
+        if (@available(macOS 26.0, *)) {
+            if (cut || _interrupted || (CMTIME_IS_NUMERIC(_last) && CMTimeCompare(pts, _last) <= 0)) {
+                _temporal->previous = nil;
+                _temporal->tick = 0;
+            }
+            if (![_temporal denoise:src to:_detail ? _temporal->output : dst time:pts]) return NO;
+            if (!_detail) return YES;
+            src = _temporal->output;
+        } else return NO;
+    }
+#endif
+    return [_detail apply:src to:dst];
+}
+
+- (BOOL)submit:(CVPixelBufferRef)image time:(CMTime)pts cut:(BOOL)cut completion:(BMediaCameraCompletion)completion {
+    if (!image || !completion || !CMTIME_IS_NUMERIC(pts) ||
+        CVPixelBufferGetPixelFormatType(image) != nv12 || !CVPixelBufferGetIOSurface(image) ||
+        CVPixelBufferGetWidth(image) != _width || CVPixelBufferGetHeight(image) != _height ||
+        CVPixelBufferGetPlaneCount(image) != 2 ||
+        dispatch_semaphore_wait(_capacity, DISPATCH_TIME_NOW)) return NO;
+
+    CVPixelBufferRetain(image);
+    dispatch_async(_queue, ^{
+        @autoreleasepool {
+            CVPixelBufferRef dst = NULL;
+            BOOL ok = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(NULL, self->_pool,
+                (__bridge CFDictionaryRef)self->_limit, &dst) == kCVReturnSuccess &&
+                [self render:image into:dst time:pts cut:cut];
+            self->_interrupted = !ok;
+            self->_last = pts;
+            completion(ok ? dst : NULL, pts);
+            if (dst) CVPixelBufferRelease(dst);
+            CVPixelBufferRelease(image);
+            dispatch_semaphore_signal(self->_capacity);
+        }
+    });
+    return YES;
 }
 @end
 

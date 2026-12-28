@@ -150,6 +150,54 @@ func testMatte() throws {
     print("PASS synchronized depth, matte coverage and timestamp failure")
 }
 
+func testScaleAndHdr() throws {
+    let w = 96, h = 54
+    let sw = w * 2, sh = h * 2
+    let step = Data((0..<(w*h)).map { i in i % w < w/2 ? UInt8(36) : 208 })
+    let chroma = Data(repeating:128, count:w*h/2)
+    try movie("step.y4m", w,h,"420mpeg2", [step + chroma])
+    try effect("mtledgescale=percent=200", "antiring.y4m", from:"step.y4m")
+    try effect("edgescale=\(sw):\(sh)", "bounded.y4m", from:"step.y4m")
+    let gpu = try planes("antiring.y4m",sw,sh,count:1)[0]
+    let cpu = try planes("bounded.y4m",sw,sh,count:1)[0]
+    try check(gpu == cpu, "2x reference and hardware disagree on a step")
+    for y in 0..<sh {
+        let row = gpu[y*sw..<(y+1)*sw]
+        try check(row.min() == 36 && row.max() == 208 &&
+                  zip(row, row.dropFirst()).allSatisfy { $0 <= $1 }, "ringing on a luma step")
+    }
+
+    let y = Data((0..<(w*h)).map { i in UInt8(16 + (i % w) * 219 / (w-1)) })
+    try movie("ramp.y4m",w,h,"420mpeg2",[y+chroma])
+    func words(_ b: [UInt8]) -> [Int] {
+        stride(from:0,to:b.count,by:2).map { Int(b[$0]) + 256 * Int(b[$0+1]) }
+    }
+    for (kind, code, other) in [("pq",16,"hlg"),("hlg",18,"pq")] {
+        let prepare = "autohdr=transfer=\(kind):peak=1000:white=203"
+        let display = "citonemap=transfer=\(kind):peak=1000"
+        let host = "metal-\(kind).y4m"
+        let reference = "pure-\(kind).y4m"
+        try effect("mtl" + prepare, host, from:"ramp.y4m")
+        try effect(prepare, reference, from:"ramp.y4m")
+        let label = " XBMCICP=9:\(code):9"
+        try check(String(decoding:read(host).prefix(while: {$0 != 10}),as:UTF8.self).contains(label), "missing \(kind) CICP")
+        let metal = try words(planes(host,w,h,size:w*h*3,count:1)[0])
+        let pure = try words(planes(reference,w,h,size:w*h*3,count:1)[0])
+        try check(zip(metal,pure).allSatisfy { abs($0 - $1) <= 1 }, "\(kind) neutral ramp parity")
+        let row = metal[0..<w]
+        try check(row.last! > row.first! + 300 && zip(row,row.dropFirst()).allSatisfy { $0 <= $1 }, "non-monotone \(kind)")
+        try check(metal[(w*h)...].allSatisfy { $0 == 512 }, "colored neutral \(kind)")
+        let failed = "bad-transfer-\(kind).y4m"
+        try run(["studio","-i",host,"-vf","citonemap=transfer=\(other)",failed],reject:true)
+        try check(!fs.fileExists(atPath:path(failed).path), "mislabelled HDR accepted")
+        let raw = try run(["studio","-i",host,"-vf",display,"sdr-\(kind).y4m"],optional:true)
+        if raw.contains("Unsupported") { continue }
+        try effect("mtl" + prepare + "," + display, "direct-\(kind).y4m", from:"ramp.y4m")
+        try check(read("sdr-\(kind).y4m") == read("direct-\(kind).y4m"), "linked \(kind) lost P010 surface metadata")
+    }
+    print("PASS bounded Metal edges, 10-bit PQ/HLG expansion, color tags and direct tone mapping")
+}
+
 func testApple() throws {
     var kernel = Array(repeating: "0", count: 135)
     kernel[15] = "512"
@@ -343,6 +391,7 @@ func suite() throws {
     try testProgram()
     try testMatte()
     if hardware {
+        try testScaleAndHdr()
         try testApple()
         try testVoice()
         try testSnapshots()

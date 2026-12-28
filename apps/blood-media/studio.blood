@@ -62,6 +62,8 @@ priv enum StudioKind {
     Detail
     Convolve
     Grain
+    Edge
+    SdrToHdr
     Depth
 }
 
@@ -81,6 +83,8 @@ priv fn studio_effect_id(kind: StudioKind) -> u32 fails { media.core.Error } {
         .Detail => 10
         .Convolve => 11
         .Grain => 12
+        .Edge => 13
+        .SdrToHdr => 14
         .Blood | .Depth => fail .InvalidArgument
     }
 }
@@ -137,10 +141,19 @@ priv fn studio_nodes(spec: str, limits: media.core.Limits) -> Vec<StudioNode> fa
                 node.amount = studio_number(args, "strength", 75)?
                 if node.amount > 100 { fail .InvalidArgument }
             }
-            "vtupscale" => {
-                node.kind = .Upscale
+            "vtupscale" | "mtledgescale" => {
+                node.kind = if name == "mtledgescale" { StudioKind.Edge } else { StudioKind.Upscale }
                 node.amount = studio_number(args, "percent", 150)?
                 if node.amount <= 100 { fail .InvalidArgument }
+            }
+            "mtlautohdr" => {
+                let opts = media.filter.parse_autohdr_args(args)?
+                if !(opts.format is .Unknown | .Yuv420p10Le) ||
+                    opts.white != std.f64.round(opts.white) || opts.peak != std.f64.round(opts.peak) {
+                    fail .InvalidArgument
+                }
+                node.kind = .SdrToHdr
+                node.amount = opts.peak.to_u32() + (opts.white.to_u32() << 14) + (if opts.hlg { 1u32 << 28 } else { 0u32 })
             }
             "citonemap" => {
                 node.kind = .HdrToSdr
@@ -261,7 +274,7 @@ priv fn studio_result_dimensions(
     let w = frame.width
     let h = frame.height
     if node.kind == .Rotate && node.amount >= 4 { return (h, w) }
-    if node.kind != .Upscale { return (w, h) }
+    if !(node.kind is .Upscale | .Edge) { return (w, h) }
     let x = w.to_u64() * node.amount.to_u64()
     let y = h.to_u64() * node.amount.to_u64()
     if x % 200 != 0 || y % 200 != 0 || x / 100 > std.u32.MAX.to_u64() || y / 100 > std.u32.MAX.to_u64() {
@@ -311,7 +324,7 @@ priv fn studio_mask(
 }
 
 priv fn studio_can_link(kind: StudioKind) -> bool {
-    kind is .Temporal | .Upscale | .Rotate | .Curves | .HdrToSdr | .Detail | .Convolve | .Grain
+    kind is .Temporal | .Upscale | .Rotate | .Curves | .HdrToSdr | .Detail | .Convolve | .Grain | .Edge | .SdrToHdr
 }
 
 priv fn studio_render(
@@ -328,13 +341,23 @@ priv fn studio_render(
         frame.side_data = media.filter.apply_side_data_rule(frame.side_data, .TransformColorSpace, limits)?
         frame.color = media.core.ColorDescriptor.bt709()
     }
+    let outgoing = if node.kind == .SdrToHdr { media.core.PixelFormat.Yuv420p10Le } else { media.core.PixelFormat.Yuv420p }
+    if node.kind == .SdrToHdr {
+        let src = frame.color
+        if !(src.primaries is .Unspecified | .Bt709) || !(src.space is .Unspecified | .Bt709) ||
+            !(src.transfer is .Unspecified | .Bt709) { fail .Unsupported }
+        frame.side_data = media.filter.apply_side_data_rule(frame.side_data, .TransformColorSpace, limits)?
+        frame.color = if node.amount >> 28 != 0 { media.core.ColorDescriptor.bt2100_hlg() }
+                      else { media.core.ColorDescriptor.bt2100_pq() }
+    }
     let pixels = limits.check_dimensions(frame.width, frame.height)?
     if node.kind == .HdrToSdr {
         let input_bytes = media.video.raw_video_frame_size(frame.width, frame.height, incoming, limits)?
         media.core.check_byte_limit(input_bytes, limits.max_frame_bytes)?
     }
     let (w, h) = studio_result_dimensions(node, frame, limits)?
-    let bytes = media.video.raw_video_frame_size(w, h, .Yuv420p, limits)?
+    let bytes = media.video.raw_video_frame_size(w, h, outgoing, limits)?
+    media.core.check_byte_limit(bytes, limits.max_frame_bytes)?
     media.core.check_byte_limit(bytes, limits.max_output_bytes)?
     if node.id == 0 {
         node.id = Studio.open(studio_effect_id(node.kind)?, frame.width, frame.height, node.amount)
@@ -416,17 +439,18 @@ priv fn studio_render(
     }
     frame.width = w
     frame.height = h
-    frame.format = .Yuv420p
+    frame.format = outgoing
     // Until the last native step, the previous CVPixelBuffer is the source
     // of truth. Materialize only at a Blood filter or sink boundary.
     if keep_native { return move frame }
-    let n = w.to_u64() * h.to_u64()
+    let row = w.to_u64() * (if outgoing == .Yuv420p10Le { 2u64 } else { 1u64 })
+    let n = row * h.to_u64()
     let y = Vec.zeroed_u8(n)
     let u = Vec.zeroed_u8(n / 4)
     let v = Vec.zeroed_u8(n / 4)
     if Studio.copy(node.id, mut y.view_of_mut(), mut u.view_of_mut(), mut v.view_of_mut()) == 0 { fail .Unsupported }
     frame.planes = [move y, move u, move v]
-    frame.strides = [w.to_u64(), w.to_u64() / 2, w.to_u64() / 2]
+    frame.strides = [row, row / 2, row / 2]
     move frame
 }
 
@@ -451,7 +475,8 @@ priv fn studio_tick(
             let .Video(vf) = move item.frame else { fail .InvalidArgument }
             frame = move vf
         } else {
-            let link = studio_can_link(nodes[i].kind) && i + 1 < nodes.len() && nodes[i + 1].kind != .HdrToSdr &&
+            let link = studio_can_link(nodes[i].kind) && i + 1 < nodes.len() &&
+                (nodes[i].kind == .SdrToHdr) == (nodes[i + 1].kind == .HdrToSdr) &&
                 studio_can_link(nodes[i + 1].kind)
             frame = try { studio_render(mut nodes[i], move frame, limits, upstream, link)? } catch {
                 e => {

@@ -81,9 +81,12 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
         }
     }
 );
+#import "ScaleAndHDR.h"
 #undef BM_SOURCE
 
 @interface BMLuma : NSObject
+- (instancetype)initScale;
+- (instancetype)initHDR:(uint32_t)config;
 - (instancetype)initWithKernel:(BOOL)kernel settings:(uint32_t)value;
 - (BOOL)setTaps:(const int16_t *)coefficients count:(size_t)n;
 - (BOOL)setGrain:(const int16_t *)table count:(size_t)n strength:(uint32_t)strength limited:(BOOL)limited;
@@ -98,17 +101,35 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
     BOOL _ready;
     id<MTLBuffer> _pattern;
 }
-- (instancetype)initWithKernel:(BOOL)kernel settings:(uint32_t)value {
+- (instancetype)initWithSource:(NSString *)source kernel:(NSString *)entry {
     self = [super init];
     if (!self) return nil;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-    if (!device || (value & 0x3fff) > 5120 || value >> 23) return nil;
-    id<MTLLibrary> library = [device newLibraryWithSource:lumaSource options:nil error:NULL];
-    id<MTLFunction> function = [library newFunctionWithName:@"live_luma"];
+    if (!device) return nil;
+    id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:NULL];
+    id<MTLFunction> function = [library newFunctionWithName:entry];
     if (!function) return nil;
     _queue = [device newCommandQueue];
     _pipeline = [device newComputePipelineStateWithFunction:function error:NULL];
     if (!_queue || !_pipeline) return nil;
+    _ready = YES;
+    return self;
+}
+- (instancetype)initScale {
+    return [self initWithSource:edgeSource kernel:@"live_scale"];
+}
+- (instancetype)initHDR:(uint32_t)config {
+    self = [self initWithSource:hdrSource kernel:@"live_hdr"];
+    if (!self) return nil;
+    _config[0] = config & 16383;
+    _config[1] = (config >> 14) & 16383;
+    _config[2] = (config >> 28) & 1;
+    if ((config >> 29) || _config[1] < 1 || _config[0] < _config[1] || _config[0] > 10000) return nil;
+    return self;
+}
+- (instancetype)initWithKernel:(BOOL)kernel settings:(uint32_t)value {
+    self = [self initWithSource:lumaSource kernel:@"live_luma"];
+    if (!self || (value & 0x3fff) > 5120 || value >> 23) return nil;
     _config[0] = kernel;
     _config[1] = (int)(value & 0x3fff) - 1024;
     _config[2] = (value >> 14) & 255;
@@ -150,9 +171,11 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
         CVPixelBufferRef pb = index < 2 ? src : dst;
         IOSurfaceRef surface = CVPixelBufferGetIOSurface(pb);
         NSUInteger p = index & 1;
+        BOOL ten = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
         if (!surface || CVPixelBufferGetPlaneCount(pb) != 2) return NO;
         MTLTextureDescriptor *desc = [MTLTextureDescriptor
-            texture2DDescriptorWithPixelFormat:p ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm
+            texture2DDescriptorWithPixelFormat:ten ? (p ? MTLPixelFormatRG16Unorm : MTLPixelFormatR16Unorm)
+                                               : (p ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm)
             width:CVPixelBufferGetWidthOfPlane(pb, p) height:CVPixelBufferGetHeightOfPlane(pb, p) mipmapped:NO];
         desc.usage = index < 2 ? MTLTextureUsageShaderRead : MTLTextureUsageShaderWrite;
         desc.storageMode = MTLStorageModeShared;
@@ -167,7 +190,8 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
     [run setBytes:_taps length:sizeof _taps atIndex:1];
     if (_pattern) [run setBuffer:_pattern offset:0 atIndex:2];
     else [run setBytes:_taps length:sizeof _taps atIndex:2];
-    MTLSize groups = MTLSizeMake((textures[0].width + 15) / 16, (textures[0].height + 15) / 16, 1);
+    int plane = CVPixelBufferGetPixelFormatType(dst) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ? 3 : 2;
+    MTLSize groups = MTLSizeMake((textures[plane].width + 15) / 16, (textures[plane].height + 15) / 16, 1);
     [run dispatchThreadgroups:groups threadsPerThreadgroup:MTLSizeMake(16,16,1)];
     [run endEncoding];
     [command commit];

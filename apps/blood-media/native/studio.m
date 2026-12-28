@@ -10,7 +10,7 @@
 #import "Camera.h"
 #import "Luma.h"
 
-enum { Temporal = 1, Upscale, Rotate, People, Subject, Histogram, Flow, Curves, HdrToSdr, Detail, Convolve, Grain };
+enum { Temporal = 1, Upscale, Rotate, People, Subject, Histogram, Flow, Curves, HdrToSdr, Detail, Convolve, Grain, Edge, SdrToHdr };
 enum { MAX_EFFECTS = 32 };
 static bool analyzes(uint32_t kind) { return kind >= People && kind <= Flow; }
 static const OSType p010 = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
@@ -229,6 +229,26 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
                 return YES;
             }
             return NO;
+        case Edge: {
+            uint64_t w = (uint64_t)width * amount, h = (uint64_t)height * amount;
+            if (amount <= 100 || amount > 400 || w % 200 || h % 200 || w > 819200 || h > 819200 ||
+                (w / 100) * (h / 100) > 33554432) return NO;
+            detail = [[BMLuma alloc] initScale];
+            output = image(w / 100, h / 100, nv12, nil);
+            return detail && output;
+        }
+        case SdrToHdr:
+            detail = [[BMLuma alloc] initHDR:amount];
+            output = image(width, height, p010, nil);
+            if (!detail || !output) return NO;
+            CVBufferSetAttachment(output, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020,
+                                  kCVAttachmentMode_ShouldPropagate);
+            CVBufferSetAttachment(output, kCVImageBufferTransferFunctionKey, amount >> 28 ?
+                kCVImageBufferTransferFunction_ITU_R_2100_HLG : kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+                kCVAttachmentMode_ShouldPropagate);
+            CVBufferSetAttachment(output, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020,
+                                  kCVAttachmentMode_ShouldPropagate);
+            return YES;
         case Detail:
         case Convolve:
         case Grain:
@@ -290,7 +310,7 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
     return NO;
 }
 - (BOOL)process {
-    if (kind == Detail || kind == Convolve || kind == Grain) return [detail apply:input to:output];
+    if (kind == Detail || kind == Convolve || kind == Grain || kind == Edge || kind == SdrToHdr) return [detail apply:input to:output];
     if (kind == HdrToSdr) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         if (@available(macOS 15.0, *)) {
@@ -596,7 +616,7 @@ static BMediaEffect *lookupEffect(uint64_t id) {
 
 uint64_t bmedia_studio_open(uint32_t kind, uint32_t width, uint32_t height, uint32_t amount) {
     @autoreleasepool {
-        if (kind < Temporal || kind > Grain || !width || !height || ((width | height) & 1) || width > 8192 || height > 8192 ||
+        if (kind < Temporal || kind > SdrToHdr || !width || !height || ((width | height) & 1) || width > 8192 || height > 8192 ||
             (uint64_t)width * height > 33554432) return 0;
         BMediaEffect *s = [BMediaEffect new];
         s->width = width;
@@ -644,11 +664,11 @@ uint32_t bmedia_studio_submit(uint64_t id, const uint8_t *y, size_t ny, const ui
 uint32_t bmedia_studio_chain(uint64_t from, uint64_t to) {
     @autoreleasepool {
         BMediaEffect *a = lookupEffect(from), *b = lookupEffect(to);
-        if (!a || !b || a == b || !a->output || b->kind == HdrToSdr || analyzes(b->kind)) return 0;
+        if (!a || !b || a == b || !a->output || !b->input || analyzes(b->kind)) return 0;
         @synchronized(from < to ? a : b) {
             @synchronized(from < to ? b : a) {
                 if (CVPixelBufferGetWidth(a->output) != b->width || CVPixelBufferGetHeight(a->output) != b->height ||
-                    CVPixelBufferGetPixelFormatType(a->output) != nv12) return 0;
+                    CVPixelBufferGetPixelFormatType(a->output) != CVPixelBufferGetPixelFormatType(b->input)) return 0;
                 CVPixelBufferRef saved = b->input;
                 b->input = a->output;
                 BOOL ok = [b process];
@@ -667,7 +687,8 @@ uint32_t bmedia_studio_copy(uint64_t id, uint8_t *y, size_t ny, uint8_t *u, size
             if (analyzes(s->kind)) return [s analyze:y count:ny];
             if (!s->output) return 0;
             uint64_t w = CVPixelBufferGetWidth(s->output);
-            uint64_t strides[] = {w, w / 2, w / 2};
+            uint64_t row = w * (CVPixelBufferGetPixelFormatType(s->output) == p010 ? 2 : 1);
+            uint64_t strides[] = {row, row / 2, row / 2};
             return planes(s->output, y, ny, u, nu, v, nv, strides, 3, false);
         }
     }

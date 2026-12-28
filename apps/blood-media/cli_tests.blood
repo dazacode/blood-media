@@ -422,3 +422,27 @@ test "macOS auto negotiation preserves software overrides, copies and strict req
     let audio = parse_convert_args(["-i", "v.mov", "-vn", "track.wav"])?
     assert !conv_auto_video(audio, true, true)
 }
+
+test "convert accepts both stdin spellings with or without an explicit input format" {
+    let wav = lcli_test_build_wav(8_000, 1_200)?
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic, media.hwaccel.Accelerator.None } {
+        std.sys.Fs.write("/source.wav", wav)?
+        assert cmd_convert_hw(parse_convert_args(["-i", "/source.wav", "-c:a", "pcm_s16le", "/file.wav"])?, false)? == 0
+        let expected = media.io.fs.read_file_bounded("/file.wav", 4_096)?
+        std.sys.Stdio.Capture.feed(wav)
+        assert cmd_convert_hw(parse_convert_args(["-i", "-", "-c:a", "pcm_s16le", "/dash.wav"])?, false)? == 0
+        assert media.io.fs.read_file_bounded("/dash.wav", 4_096)? == expected
+        std.sys.Stdio.Capture.feed(wav)
+        assert cmd_convert_hw(parse_convert_args(["-f", "wav", "-i", "pipe:0", "-c:a", "pcm_s16le", "/pipe.wav"])?, false)? == 0
+        assert media.io.fs.read_file_bounded("/pipe.wav", 4_096)? == expected
+    }
+}
+
+test "convert accepts stdin exactly at the remaining input budget and rejects an extra byte" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed([1u8, 2, 3])
+        assert std.bytes.eq(cli_read_stdin_bounded(3)?, [1u8, 2, 3])
+        std.sys.Stdio.Capture.feed([1u8, 2, 3, 4])
+        assert (try cli_read_stdin_bounded(3)) is .Err(.LimitExceeded)
+    }
+}

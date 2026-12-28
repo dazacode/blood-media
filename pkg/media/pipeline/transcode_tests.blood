@@ -228,7 +228,7 @@ test "Ogg Opus decodes the same buffered, streamed, and threaded, with the end-o
     let decoded = open_format_bytes_as(.Wav, whole, media.container.DemuxOptions { limits: lim.clone() })?
     let bytes: u64 = 0
     while decoded.read_packet()? is .Some(p) { bytes += p.data.len() }
-    let pre_skip = src.info().streams[0].extradata[10].to_u64()
+    let pre_skip = std.bytes.load_u16_le(src.info().streams[0].extradata, 10).to_u64()
     assert bytes == (last * 960 - 480 - pre_skip) * 4
     let seeked = provide { std.tasks.PoolTasks } { pt_ogg_paths_agree(ogg, .Some(333_000), lim)? }
     assert seeked.len() + 15_984 * 4 == whole.len()

@@ -1,0 +1,344 @@
+// End-to-end tests against a compiled CLI. Use deterministic patterns and
+// explicitly constructed Y4M and PCM data, independent of the media codecs.
+import Foundation
+import CoreGraphics
+import ImageIO
+
+let fs = FileManager.default
+let binary = URL(fileURLWithPath: CommandLine.arguments[1]).standardizedFileURL
+let root = fs.temporaryDirectory.appendingPathComponent("blood-studio-\(UUID())")
+let hardware = CommandLine.arguments.contains("--hardware")
+
+func path(_ file: String) -> URL { root.appendingPathComponent(file) }
+func read(_ file: String) -> Data { try! Data(contentsOf: path(file)) }
+
+func check(_ value: @autoclosure () -> Bool, _ reason: String, line: Int = #line) throws {
+    if !value() { throw NSError(domain: "StudioTest", code: line, userInfo: [NSLocalizedDescriptionKey: reason]) }
+}
+
+@discardableResult
+func run(_ args: [String], reject: Bool = false, optional: Bool = false) throws -> String {
+    let task = Process()
+    task.executableURL = binary
+    task.currentDirectoryURL = root
+    task.arguments = args
+    let logs = Pipe()
+    task.standardError = logs
+    try task.run()
+    let msg = String(decoding: logs.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    task.waitUntilExit()
+    let label = args.joined(separator: " ")
+    try check(task.terminationReason == .exit, "abnormal exit \(label)")
+    if optional && task.terminationStatus != 0 && msg.contains("Unsupported") {
+        print("SKIP unsupported device configuration \(label)")
+        return msg
+    }
+    try check((task.terminationStatus == 0) != reject, "\(label)\n\(msg.prefix(360))")
+    return msg
+}
+
+let width = 320, height = 180, area = width * height
+let offsets = [0, 4, -3, 4, 0, -4, 0, 3, -2, 0, 4, 0]
+
+func movie(_ file: String, _ w: Int, _ h: Int, _ format: String, _ frames: [Data]) throws {
+    var data = Data("YUV4MPEG2 W\(w) H\(h) F60:1 Ip A1:1 C\(format)\n".utf8)
+    for pixels in frames {
+        data.append(contentsOf: "FRAME\n".utf8)
+        data.append(pixels)
+    }
+    try data.write(to: path(file), options: .withoutOverwriting)
+}
+
+func planes(_ file: String, _ w: Int = width, _ h: Int = height,
+            size: Int? = nil, count: Int = 6) throws -> [[UInt8]] {
+    let data = read(file)
+    let header = String(decoding: data.prefix(while: { $0 != 10 }), as: UTF8.self)
+    try check(header.hasPrefix("YUV4MPEG2 W\(w) H\(h) F60:1 Ip "), "\(file) header \(header)")
+    let step = size ?? (w * h * 3 / 2)
+    var pos = header.utf8.count + 1
+    var frames = [[UInt8]]()
+    for _ in 0..<count {
+        try check(pos + 6 + step <= data.count && data[pos..<pos+6] == Data("FRAME\n".utf8), "\(file) framing")
+        pos += 6
+        frames.append(Array(data[pos..<pos+step]))
+        pos += step
+    }
+    try check(pos == data.count, "\(file) unexpected trailing data")
+    return frames
+}
+
+func fixtures() throws {
+    var seed: UInt32 = 77
+    func next() -> UInt8 {
+        seed = seed &* 1_664_525 &+ 1_013_904_223
+        return 38 + UInt8((seed >> 20) % 182)
+    }
+    let cells = (0..<(area / 16)).map { _ in next() }
+    let uv = Data((0..<area/2).map { i in UInt8(76 + i % 103) })
+    var shake = [Data]()
+    for delta in offsets {
+        var data = Data(capacity: area * 3 / 2)
+        for y in 0..<height {
+            for x in 0..<width {
+                let xx = (x + width - delta) % width
+                data.append(cells[y / 4 * (width / 4) + xx / 4])
+            }
+        }
+        data.append(uv)
+        shake.append(data)
+    }
+    try movie("shake.y4m", width, height, "420mpeg2", shake)
+    try movie("src.y4m", width, height, "420mpeg2", Array(shake.prefix(6)))
+    let mask = Data((0..<area).map { i in i % width < width / 2 ? UInt8(0) : 255 })
+    try movie("matte.y4m", width, height, "mono", Array(repeating: mask, count: 6))
+    try movie("short.y4m", width, height, "mono", [mask])
+    func constant(_ code: UInt8) -> Data {
+        Data(repeating: code, count: 32 * 18) + Data(repeating: 128, count: 32 * 9)
+    }
+    try movie("cam.y4m", 32, 18, "420mpeg2", [145,18,18,18,160,170].map(constant))
+    try movie("backup.y4m", 32, 18, "420mpeg2", [85,86,87,88,89,90].map(constant))
+    try movie("early.y4m", 32, 18, "420mpeg2", [constant(45)])
+    var pq = Data()
+    for i in 0..<(area * 3 / 2) {
+        let value = i < area ? 64 + (i % width) * 876 / (width - 1) : 512
+        pq.append(UInt8(value & 255))
+        pq.append(UInt8(value >> 8))
+    }
+    try movie("hdr.y4m", width, height, "420p10", [pq,pq])
+    let lut = "LUT_1D_SIZE 705\n" + (0..<705).map { i -> String in
+        let t = Double(704 - i) / 704
+        return "\(t) \(t) \(t)\n"
+    }.joined()
+    try Data(lut.utf8).write(to: path("invert.cube"))
+}
+
+@discardableResult
+func effect(_ spec: String, _ result: String, from src: String = "src.y4m") throws -> String {
+    try run(["studio", "-i", src, "-vf", spec, result])
+}
+
+func testProgram() throws {
+    try run(["studio", "-i", "cam.y4m", "-live", "[cam]null[out]", "-delay", "2", "clock.y4m"])
+    try check(read("cam.y4m") == read("clock.y4m"), "delay changed the clip or lost its tail")
+    let spec = "[cam][aux]autoswitch=on=dark:hold=2[out]"
+    let cmd = ["studio", "-i", "cam.y4m", "-i", "backup.y4m", "-live", spec, "-delay", "2"]
+    try run(cmd + ["program.y4m"])
+    let ys = try planes("program.y4m", 32, 18).map { $0[0] }
+    try check(ys == [145,86,87,88,89,170], "unexpected source selection \(ys)")
+    try run(["studio", "-i", "cam.y4m", "-i", "early.y4m", "-live", spec, "unexpected.y4m"], reject:true)
+    try check(!fs.fileExists(atPath: path("unexpected.y4m").path), "failed switch left a partial program")
+    try run(cmd + ["cam.y4m"], reject:true)
+    try check(read("cam.y4m") == read("clock.y4m"), "existing file changed")
+    try run(["studio", "-i", "src.y4m", "-live", "[a]colorscope=x=4:y=6:w=16:h=10[out]", "scope.y4m"])
+    print("PASS switch, delayed drain, portable scope and exclusive recording")
+}
+
+func testMatte() throws {
+    let args = ["studio", "-i", "src.y4m", "-depth"]
+    try run(args + ["matte.y4m", "-vf", "depth=mode=cutout", "alpha.y4m"])
+    let rgba = try planes("alpha.y4m", size: area * 4)
+    for pixels in rgba {
+        try check(pixels[area * 3] == 0 && pixels[area * 4 - 1] == 255, "inverted alpha")
+    }
+    try run(args + ["matte.y4m", "-vf", "depth=mode=blur:radius=12", "portrait.y4m"])
+    let src = try planes("src.y4m")
+    let bokeh = try planes("portrait.y4m")
+    try check(bokeh[1][0..<width/2] != src[1][0..<width/2] &&
+              bokeh[1][width/2..<width] == src[1][width/2..<width], "matte blur affected the wrong region")
+    try run(args + ["short.y4m", "-vf", "depth=mode=heatmap", "unfinished.y4m"], reject:true)
+    try check(!fs.fileExists(atPath: path("unfinished.y4m").path), "failed depth left a partial program")
+    print("PASS synchronized depth, matte coverage and timestamp failure")
+}
+
+func testApple() throws {
+    var kernel = Array(repeating: "0", count: 135)
+    kernel[15] = "512"
+    kernel[67] = "4096"
+    kernel[82] = "-512"
+    let specs = ["clarity=amount=1.125:peak=22:flip=true", "fir15x9=taps='\(kernel.joined(separator: " "))'"]
+    for (i, spec) in specs.enumerated() {
+        try effect(spec, "cpu-\(i).y4m")
+        try effect("mtl" + spec, "gpu-\(i).y4m")
+        try check(read("cpu-\(i).y4m") == read("gpu-\(i).y4m"), "Metal parity \(spec)")
+    }
+    for move in ["identity", "mirror", "flip", "180", "90", "270", "transpose", "transverse"] {
+        try effect("orient=\(move)", "cpu-\(move).y4m")
+        try effect("vtrotate=\(move)", "vt-\(move).y4m")
+        try check(read("cpu-\(move).y4m") == read("vt-\(move).y4m"), "orientation \(move)")
+    }
+    try effect("mtl" + specs[0] + ",vtrotate=90,cigrade=file=invert.cube",
+               "chain.y4m")
+    try effect("cigrade=file=invert.cube:reload=true", "split.y4m", from: "vt-90.y4m")
+    try effect("vtrotate=90", "split-rot.y4m", from: "gpu-0.y4m")
+    try effect("cigrade=file=invert.cube:reload=true", "split-grade.y4m", from: "split-rot.y4m")
+    try check(read("chain.y4m") == read("split-grade.y4m"), "chained surface and round trip differ")
+    let negative = try planes("split.y4m", height, width)
+    let source = try planes("vt-90.y4m", height, width)
+    try check(negative[0][0..<area] != source[0][0..<area], "LUT left luma unchanged")
+    print("PASS Metal transfer parity, 8 transforms and 705-knot Core Image chain")
+
+    for name in ["cihistogram", "colorscope"] {
+        let text = try effect(name, name + ".y4m")
+        let rows = text.split(separator:"\n").filter { $0.first == "{" }
+        try check(rows.count == 6, "\(name) missing report")
+        for (i, line) in rows.enumerated() {
+            let obj = try JSONSerialization.jsonObject(with: Data(line.utf8)) as! [String: Any]
+            let bins = obj["rgb128"] as! [Int]
+            try check(obj["tick"] as? Int == i && bins.count == 384, "\(name) invalid tick or shape")
+            for offset in [0,128,256] {
+                try check(bins[offset..<(offset+128)].reduce(0,+) == area, "\(name) count")
+            }
+        }
+        let scoped = try planes(name + ".y4m")
+        let clean = try planes("src.y4m")
+        try check(scoped == clean, "scope modified source")
+    }
+    for t in ["pq", "hlg"] {
+        let msg = try run(["studio", "-i", "hdr.y4m", "-vf", "citonemap=transfer=\(t):peak=1000", t + ".y4m"], optional:true)
+        if msg.contains("Unsupported") { continue }
+        let data = try planes(t + ".y4m", count:2)[0]
+        let row = data[..<width]
+        try check(row.last! > row.first! + 48 && row.min()! >= 15 && row.max()! <= 236, "\(t) SDR ramp")
+    }
+    print("PASS RGB scope conservation and HDR ramps on supported configurations")
+
+    try effect("stabilize=zoom=1.25:smoothing=0:search=12", "fixed.y4m", from:"shake.y4m")
+    try effect("visionstab=zoom=1.25:smoothing=0.92:search=12", "smooth.y4m", from:"shake.y4m")
+    func residual(_ file: String) throws -> Int {
+        let frames = try planes(file, count:offsets.count)
+        var sum = 0
+        for i in 1..<frames.count {
+            for j in stride(from:0, to:area, by:19) {
+                sum += abs(Int(frames[i][j]) - Int(frames[i-1][j]))
+            }
+        }
+        return sum
+    }
+    let still = try residual("fixed.y4m")
+    let smooth = try residual("smooth.y4m")
+    try check(still > 0 && smooth * 2 < still, "camera motion \(still) -> \(smooth)")
+    try effect("visionflow=strength=0.75:threshold=32", "flow.y4m")
+    let motion = try planes("flow.y4m")
+    let original = try planes("src.y4m")
+    try check(motion[0] == original[0], "denoiser must prime on the original frame")
+    try effect("saliency=size=90x160", "shorts.y4m")
+    _ = try planes("shorts.y4m", 90, 160)
+    try effect("person=mode=cutout", "person.y4m")
+    _ = try planes("person.y4m", size:area * 4)
+    print("PASS Vision flow, shake, 9:16 framing and person mask")
+
+    let frame = Data(original[0])
+    // A 4x4 mosaic with explicit plane order, at a supported processor size.
+    var big = Data()
+    for plane in [0,1,2] {
+        let start = plane == 0 ? 0 : area + (plane - 1) * area / 4
+        let w = plane == 0 ? width : width / 2
+        let h = plane == 0 ? height : height / 2
+        for y in 0..<(h * 4) {
+            let base = start + (y % h) * w
+            for _ in 0..<4 { big.append(frame[base..<base+w]) }
+        }
+    }
+    try movie("hd.y4m", 1280, 720, "420mpeg2", Array(repeating:big, count:3))
+    for (processor, w, h) in [("vtdenoise=strength=70",1280,720), ("vtupscale=percent=150",1920,1080)] {
+        let dest = String(processor.prefix(6)) + ".y4m"
+        let msg = try run(["studio","-i","hd.y4m","-vf",processor,dest], optional:true)
+        if msg.contains("Unsupported") { continue }
+        print("  processed \(processor) at \(w)x\(h)")
+        let frames = try planes(dest, w, h, count:3)
+        try check(frames[0].prefix(w * h).contains(where: { $0 > 90 }), "empty hardware output")
+    }
+    print("PASS available VideoToolbox processors")
+}
+
+func testSnapshots() throws {
+    let w = 3840, h = 2160
+    func picture(_ code: UInt8) -> Data {
+        Data(repeating:code, count:w*h) + Data(repeating:128, count:w*h/2)
+    }
+    try movie("ultra.y4m", w, h, "420mpeg2", [40,84,128,172,216].map(picture))
+    let args = ["studio", "-i", "ultra.y4m", "-vf", "null", "-snapshots", "1", "still"]
+    let log = try run(args, optional:true)
+    if log.contains("Unsupported") { return }
+    var last = -40
+    for i in 0..<5 {
+        let src = CGImageSourceCreateWithURL(path("still-\(i).jpg") as CFURL, nil)!
+        let frame = CGImageSourceCreateImageAtIndex(src,0,nil)!
+        try check(frame.width == w && frame.height == h, "wrong JPEG dimensions")
+        let ctx = CGContext(data:nil, width:1, height:1, bitsPerComponent:8, bytesPerRow:4,
+                            space:CGColorSpaceCreateDeviceRGB(), bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.draw(frame,in:CGRect(x:0,y:0,width:1,height:1))
+        let current = Int(ctx.data!.assumingMemoryBound(to:UInt8.self)[0])
+        try check(current > last + 20, "snapshot reordering or stale session data")
+        last = current
+    }
+    let first = read("still-0.jpg")
+    try run(args,reject:true)
+    try check(read("still-0.jpg") == first, "existing snapshot changed")
+    print("PASS five ordered 4K JPEGs and exclusive create")
+}
+
+func testVoice() throws {
+    // A partial render hop at EOF and different levels in the two channels.
+    let n = 48_067
+    var pcm = Data()
+    func word(_ x: Int) -> Data {
+        Data([UInt8(x & 255), UInt8((x >> 8) & 255)])
+    }
+    func dword(_ x: Int) -> Data { word(x) + word(x >> 16) }
+    for i in 0..<n {
+        let a = i % 160
+        let envelope = min(12, min(i / 300, (n-i) / 300))
+        let dry = (abs(a - 80) - 40) * 16 * envelope
+        pcm.append(word(dry + ((i * 1567 % 317) - 158)))
+        pcm.append(word(dry / 3 - ((i * 947 % 157) - 78)))
+    }
+    var file = Data("RIFF".utf8) + dword(36 + pcm.count) + Data("WAVEfmt ".utf8)
+    file.append(dword(16))
+    file.append(word(1) + word(2) + dword(48_000) + dword(192_000) + word(4) + word(16))
+    file.append(Data("data".utf8) + dword(pcm.count) + pcm)
+    try file.write(to:path("voice.wav"))
+    func audio(_ path: String) throws -> Data {
+        let data = read(path)
+        let marker = data.range(of:Data("data".utf8))!
+        let begin = marker.upperBound + 4
+        try check(data.count - begin == pcm.count, "\(path) dropped or padded PCM samples")
+        return data[begin...]
+    }
+    let shape = "broadcast=presence=3:deess=6"
+    try run(["convert","-i","voice.wav","-af",shape,"-c:a","pcm_s16le","scalar.wav"])
+    try run(["studio","-i","voice.wav","-af",shape,"accelerate.wav"])
+    let host = try audio("accelerate.wav")
+    let scalar = try audio("scalar.wav")
+    try check(host == scalar && host != pcm, "spectral processor bypassed or disagreed with Blood")
+    let dry = try run(["studio","-i","voice.wav","-af","voiceisolation=mix=0","dry.wav"], optional:true)
+    if dry.contains("Unsupported") { return }
+    let bypass = try audio("dry.wav")
+    try check(bypass == pcm, "dry pass changed the samples or moved the clock")
+    let wet = try run(["studio","-i","voice.wav","-af","voiceisolation=mix=100:hq=true," + shape,"wet.wav"], optional:true)
+    if wet.contains("Unsupported") { return }
+    let wetPCM = try audio("wet.wav")
+    try check(wetPCM != host && wetPCM.contains(where: { $0 != 0 }), "voice processor did not produce wet audio")
+    print("PASS 48,067 stereo frames, dry alignment, wet isolation and broadcast parity")
+}
+
+
+func suite() throws {
+    try fs.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? fs.removeItem(at: root) }
+    try fixtures()
+    try testProgram()
+    try testMatte()
+    if hardware {
+        try testApple()
+        try testVoice()
+        try testSnapshots()
+    }
+}
+
+do {
+    try suite()
+} catch {
+    FileHandle.standardError.write(Data("FAIL \(error) \((error as NSError).localizedDescription)\n".utf8))
+    exit(1)
+}

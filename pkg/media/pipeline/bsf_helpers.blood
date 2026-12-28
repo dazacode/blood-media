@@ -587,7 +587,7 @@ priv fn adts_sample_rate_from_idx(idx: u8) -> u32 {
 
 /// True when `data` begins with an ADTS syncword (`0xFFFx` with layer `00`).
 priv fn has_adts_sync(data: [u8]) -> bool {
-    data.len() >= 7 && data[0] == 0xFF && (data[1] & 0xF6) == 0xF0
+    data.len() >= 2 && data[0] == 0xFF && (data[1] & 0xF6) == 0xF0
 }
 
 /// Parses a 7- or 9-byte ADTS header starting at byte offset `at` of `data`.

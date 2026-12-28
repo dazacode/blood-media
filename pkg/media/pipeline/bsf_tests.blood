@@ -777,3 +777,38 @@ test "aac_adtstoasc splits multi-frame ADTS packets with cumulative timestamps a
     let bsf3 = Bsf.init(st, BitstreamFilterSpec { name: "aac_adtstoasc" }, tight)?
     assert (try bsf3.filter_packet(multi_pkt)) is .Err(.LimitExceeded)
 }
+
+test "aac_adtstoasc uses the stream clock and publishes ASC only on a complete packet" {
+    let stream = mk_stream(.Aac, .Audio, [])
+    let bsf = Bsf.init(stream, BitstreamFilterSpec { name: "aac_adtstoasc" }, media.core.Limits.default())?
+    // Three 44.1 kHz AAC-LC frames. 3 * 1024 samples round to 6269 ticks at 90 kHz.
+    let frame: Vec<u8> = [0xFFu8, 0xF1, 0x50, 0x80, 0x01, 0x1F, 0xFC, 0x21]
+    let data = std.bytes.Bytes.new()
+    for _ in 0..3 { data.push_bytes(frame) }
+    let pkt = mk_pkt(std.bytes.Bytes.into_vec(move data), true)
+    pkt.timing.time_base = media.core.Rational { num: 0, den: 1 }
+    pkt.timing.pts = .Some(9)
+    pkt.timing.dts = .None
+    let bad = pkt.clone()
+    bad.data = bad.data.slice(0, bad.data.len() - 1)
+    assert (try bsf.filter_packet(move bad)) is .Err(.Truncated)
+    assert bsf.output_extradata() is .None
+
+    let mixed = pkt.clone()
+    mixed.data[frame.len() + 2] = 0x4C // 48 kHz cannot share the first frame's sample clock and ASC.
+    assert (try bsf.filter_packet(move mixed)) is .Err(.Unsupported)
+    assert bsf.output_extradata() is .None
+    let out = bsf.filter_packet(move pkt)?
+    assert out.len() == 3 && out[0].side_data.len() == 1
+    assert out[0].side_data[0].tag == NEW_EXTRADATA_TAG
+    assert out[1].side_data.is_empty() && out[2].side_data.is_empty()
+    assert out[0].timing.time_base == stream.time_base && out[2].timing.time_base == stream.time_base
+    assert out[0].timing.pts == .Some(9) && out[0].timing.duration == .Some(2_090)
+    assert out[1].timing.pts == .Some(2_099) && out[1].timing.duration == .Some(2_090)
+    assert out[2].timing.pts == .Some(4_189) && out[2].timing.duration == .Some(2_089)
+    assert out[2].timing.dts is .None
+    // A short sync prefix is still truncated when ASC is already available.
+    assert (try bsf.filter_packet(mk_pkt(frame.slice(0, 4), true))) is .Err(.Truncated)
+    let raw = bsf.filter_packet(mk_pkt([0x21u8, 0x10], true))?
+    assert raw.len() == 1 && std.bytes.eq(raw[0].data, [0x21u8, 0x10])
+}

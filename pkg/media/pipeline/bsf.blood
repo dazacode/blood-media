@@ -1544,6 +1544,20 @@ priv fn init_aac_adtstoasc(stream: media.core.StreamInfo, limits: media.core.Lim
     }
 }
 
+priv fn emit_adts_config(mut s: AacAdtsToAscState, mut pkt: media.core.Packet, hdr: AdtsHeader) fails { media.core.Error } {
+    if s.asc.is_none() {
+        let asc = build_asc_from_adts(hdr)
+        attach_new_extradata(mut pkt, asc, s.limits)?
+        s.asc = .Some(move asc)
+        s.emitted_side_data = true
+    } else if !s.emitted_side_data {
+        if s.asc is .Some(asc) {
+            attach_new_extradata(mut pkt, asc, s.limits)?
+            s.emitted_side_data = true
+        }
+    }
+}
+
 priv fn filter_aac_adtstoasc(mut s: AacAdtsToAscState, move pkt: media.core.Packet) -> Vec<media.core.Packet> fails { media.core.Error } {
     media.core.check_byte_limit(pkt.data.len(), s.limits.max_packet_bytes)?
     if s.asc.is_some() && !has_adts_sync(pkt.data) {
@@ -1556,17 +1570,7 @@ priv fn filter_aac_adtstoasc(mut s: AacAdtsToAscState, move pkt: media.core.Pack
         let raw_buf = std.bytes.Bytes.with_capacity(raw_len)
         raw_buf.push_bytes(pkt.data[first_hdr.header_len..first_hdr.frame_len])
         pkt.data = std.bytes.Bytes.into_vec(move raw_buf)
-        if s.asc.is_none() {
-            let asc = build_asc_from_adts(first_hdr)
-            attach_new_extradata(mut pkt, asc, s.limits)?
-            s.asc = .Some(move asc)
-            s.emitted_side_data = true
-        } else if !s.emitted_side_data {
-            if s.asc is .Some(asc) {
-                attach_new_extradata(mut pkt, asc, s.limits)?
-                s.emitted_side_data = true
-            }
-        }
+        emit_adts_config(mut s, mut pkt, first_hdr)?
         return [move pkt]
     }
     // Multi-frame ADTS PES packet: split every concatenated ADTS frame into its own raw packet.
@@ -1581,6 +1585,12 @@ priv fn filter_aac_adtstoasc(mut s: AacAdtsToAscState, move pkt: media.core.Pack
             fail .LimitExceeded
         }
         let hdr = parse_adts_header_at(pkt.data, pos)?
+        // Cumulative sample counts use one clock and one decoder configuration.
+        if hdr.sampling_freq_index != first_hdr.sampling_freq_index
+            || hdr.audio_object_type != first_hdr.audio_object_type
+            || hdr.channel_config != first_hdr.channel_config {
+            fail .Unsupported
+        }
         let raw_start = pos + hdr.header_len
         let raw_end = pos + hdr.frame_len
         let raw_buf = std.bytes.Bytes.with_capacity(raw_end - raw_start)
@@ -1604,7 +1614,7 @@ priv fn filter_aac_adtstoasc(mut s: AacAdtsToAscState, move pkt: media.core.Pack
                 pts: f_pts
                 dts: f_dts
                 duration: f_dur
-                time_base: pkt.timing.time_base
+                time_base: src_tb
             }
             pos: if out.is_empty() { pkt.pos } else { .None }
             keyframe: true
@@ -1613,21 +1623,13 @@ priv fn filter_aac_adtstoasc(mut s: AacAdtsToAscState, move pkt: media.core.Pack
             data: std.bytes.Bytes.into_vec(move raw_buf)
             side_data: if out.is_empty() { pkt.side_data.clone() } else { [] }
         }
-        if s.asc.is_none() {
-            let asc = build_asc_from_adts(hdr)
-            attach_new_extradata(mut sub_pkt, asc, s.limits)?
-            s.asc = .Some(move asc)
-            s.emitted_side_data = true
-        } else if !s.emitted_side_data {
-            if s.asc is .Some(asc) {
-                attach_new_extradata(mut sub_pkt, asc, s.limits)?
-                s.emitted_side_data = true
-            }
-        }
         out.push(move sub_pkt)
         cum_samples = next_samples
         pos = raw_end
     }
+    // Commit the ASC only once the entire packet has validated. A truncated
+    // later frame must not consume the next successful configuration event.
+    emit_adts_config(mut s, mut out[0], first_hdr)?
     out
 }
 

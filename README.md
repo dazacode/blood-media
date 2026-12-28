@@ -100,6 +100,17 @@ mkdir -p build
 
 Each Mac reports decode and encode support separately, down to individual ProRes profiles. AV1 and VP9 are decode-only in this adapter. Plain codec names allow automatic hardware selection with CPU fallback. Explicit VideoToolbox requests require hardware unless you pass `--hwaccel-fallback cpu`. The benchmark times both backends and compares the decoded pixels. See the [supported formats and benchmark method](docs/HWACCEL.md#apple-silicon-on-macos).
 
+## Live studio
+
+Process a Y4M feed through a clocked graph, including optional switching to a second video source. Use `-` for the primary input or output to stream frames through pipes.
+
+```sh
+./build/blood-media studio -i camera.y4m -live '[in]temporaldenoise,clarity[out]' -delay 2 program.y4m
+./build/blood-media studio --help
+```
+
+The [live studio guide](docs/LIVE_STUDIO.md) covers masks, scopes, live curves, capture, HDR, speech processing and hardware requirements. The [OBS AirPlay output](apps/blood-media/obs/README.md) builds separately.
+
 ## Documentation
 
 | Document | Purpose |

@@ -1,0 +1,46 @@
+namespace media.filter
+
+test "capture accepts direct YUV jobs without waiting, returns overload and drains the tail in order" {
+    let lim = media.core.Limits.strict()
+    let graph = LiveGraph.new("[in]temporaldenoise,clarity=amount=0:flip=true[out]", 1, lim)?
+    let input = std.sync.Channel.new<CaptureTick>(2)
+    let output = std.sync.Channel.new<CaptureTick>(2)
+    defer std.sync.Channel.release(move input)
+    defer std.sync.Channel.release(move output)
+    for i in 0u64..3 {
+        let f = live_gray(4, 2, 54, i.to_i64())
+        f.format = .Nv12
+        f.color = media.core.ColorDescriptor.bt709()
+        f.planes[0][0] = 72
+        f.planes.push([44, 45, 64, 65])
+        f.strides.push(4)
+        let tick = CaptureTick { tick: i, frames: [.Video(move f)] }
+        let res = input.try_send(move tick)
+        if i < 2 { assert res.is_ok() }
+        else {
+            let .Err(.Full { item }) = move res else { assert false; return }
+            assert item.tick == 2
+        }
+    }
+    input.close()
+    assert run_capture(move graph, input, output)? == 2
+    for i in 0u64..2 {
+        let .Ok(job) = output.try_recv() else { assert false; return }
+        let .Video(frame) = job.frames[0] else { assert false; return }
+        assert job.tick == i
+        assert frame.format == .Nv12 && frame.planes[0][3] == 72
+        assert frame.planes[1] == [64, 65, 44, 45] && frame.side_data[0].tag == "cc"
+    }
+    assert output.try_recv() is .Err(.Closed)
+}
+
+test "a bad camera tick closes both channel endpoints" {
+    let graph = LiveGraph.new("[in]null[out]", 0, media.core.Limits.strict())?
+    let input = std.sync.Channel.new<CaptureTick>(1)
+    let output = std.sync.Channel.new<CaptureTick>(1)
+    defer std.sync.Channel.release(move input)
+    defer std.sync.Channel.release(move output)
+    assert input.try_send(CaptureTick { tick: 0, frames: [] }).is_ok()
+    assert (try run_capture(move graph, input, output)).is_err()
+    assert input.is_closed() && output.is_closed()
+}

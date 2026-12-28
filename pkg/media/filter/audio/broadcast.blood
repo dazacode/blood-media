@@ -1,0 +1,305 @@
+/// Speech dynamics with a 512-point, 50%-overlapped sine window. The first
+/// sample and the tail are reconstructed with zero-padded boundary hops.
+/// Keep packet boundaries so every timestamp and attachment stays with its
+/// original samples, even if a packet is shorter than one transform hop.
+namespace media.filter
+
+priv const VOICE_N: u64 = 512
+priv const VOICE_H: u64 = 256
+
+@derive(Copy, Show)
+pub struct VoiceOptions {
+    /// Low shelf at 240 Hz and presence boost near 3 kHz, in dB.
+    pub warmth: f64 = 0.0
+    pub presence: f64 = 3.0
+    /// Maximum dynamic cut near 7 kHz, in dB.
+    pub deess: f64 = 5.0
+    /// Dynamic EQ threshold in dBFS. Only high-level narrow bands trigger it.
+    pub threshold: f64 = -30.0
+    /// Spectral noise reduction in dB. Zero disables the noise estimator.
+    pub suppress: f64 = 0.0
+    pub mix: f64 = 1.0
+}
+
+priv fn voice_validate(opts: VoiceOptions) fails { media.core.Error } {
+    if !(opts.warmth >= -12.0 && opts.warmth <= 12.0 &&
+         opts.presence >= -12.0 && opts.presence <= 12.0 &&
+         opts.deess >= 0.0 && opts.deess <= 24.0 &&
+         opts.threshold >= -96.0 && opts.threshold <= 0.0 &&
+         opts.suppress >= 0.0 && opts.suppress <= 48.0 &&
+         opts.mix >= 0.0 && opts.mix <= 1.0) { fail .InvalidArgument }
+}
+
+pub fn parse_voice_args(args: [Arg], isolate: bool) -> VoiceOptions fails { media.core.Error } {
+    let opts = if isolate { VoiceOptions { deess: 0.0, presence: 0.0, suppress: 18.0 } } else { VoiceOptions {} }
+    for arg in args {
+        match arg.key {
+            .Some("warmth") if !isolate => opts.warmth = fa_parse_db(arg.value)?
+            .Some("presence") if !isolate => opts.presence = fa_parse_db(arg.value)?
+            .Some("deess") if !isolate => opts.deess = fa_parse_db(arg.value)?
+            .Some("threshold") => opts.threshold = fa_parse_db(arg.value)?
+            .Some("suppress") => opts.suppress = fa_parse_db(arg.value)?
+            .Some("mix") => opts.mix = live_unit(arg.value)?
+            _ => fail .InvalidArgument
+        }
+    }
+    voice_validate(opts)?
+    opts
+}
+
+priv struct VoiceRange {
+    priv count: u64
+    priv timing: media.core.Timestamp
+    priv side_data: Vec<media.core.SideData>
+    priv bytes: u64
+    priv samples: Vec<Vec<f64>>
+}
+
+priv struct VoiceLane {
+    priv input: Vec<f64>
+    priv overlap: Vec<f64>
+}
+
+pub struct VoiceState {
+    priv options: VoiceOptions
+    priv plan: media.dsp.FftPlan
+    priv window: Vec<f64>
+    priv bank: Vec<VoiceLane>
+    priv rate: u32 = 0
+    priv layout: media.core.ChannelLayout = .Mono
+    priv format: media.core.SampleFormat = .Unknown
+    priv bands: Vec<f64>
+    priv sib: Vec<f64>
+    priv gain: Vec<f64>
+    priv noise: Vec<f64>
+    priv waiting: Vec<VoiceRange>
+    priv buffered: u64 = 0
+    priv filled: u64 = 0
+    priv hops: u64 = 0
+    priv complete: bool = false
+}
+
+pub fn VoiceState.new(options: VoiceOptions, limits: media.core.Limits) -> VoiceState fails { media.core.Error } {
+    voice_validate(options)?
+    media.core.check_byte_limit(VOICE_N * 64, limits.max_output_bytes)?
+    let window: Vec<f64> = Vec.with_capacity(VOICE_N)
+    for i in 0..VOICE_N {
+        window.push(std.f64.sin(media.dsp.PI * (i.to_f64() + 0.5) / VOICE_N.to_f64()))
+    }
+    VoiceState {
+        options, window: move window, plan: media.dsp.FftPlan.new(VOICE_N, limits)?
+        bank: [], bands: [], sib: [], gain: [], noise: [], waiting: []
+    }
+}
+
+/// Bell-shaped profile in log frequency. Centers and bandwidths are in Hz
+/// and octaves. A zero-Hz bin is separately handled by the bass shelf.
+priv fn voice_bell(hz: f64, center: f64, width: f64) -> f64 {
+    if hz <= 0.0 { return 0.0 }
+    let x = std.f64.log2(hz / center) / width
+    std.f64.exp(-0.5 * x * x)
+}
+
+priv fn voice_prepare(mut state: VoiceState, frame: media.core.AudioFrame, channels: u64) {
+    state.rate = frame.sample_rate
+    state.format = frame.format
+    state.layout = frame.layout
+    for _ in 0..channels {
+        state.bank.push(VoiceLane { input: Vec.filled(VOICE_N, 0.0), overlap: Vec.filled(VOICE_H, 0.0) })
+    }
+    for k in 0..(VOICE_H + 1) {
+        let f = frame.sample_rate.to_f64() * k.to_f64() / VOICE_N.to_f64()
+        let x = f / 240.0
+        state.bands.push(state.options.warmth / (1.0 + x * x)
+            + state.options.presence * voice_bell(f, 3000.0, 0.65))
+        state.sib.push(state.options.deess * voice_bell(f, 7000.0, 0.42))
+        state.gain.push(1.0)
+        state.noise.push(0.0)
+    }
+}
+
+priv fn voice_swish(x: f64) -> f64 {
+    x / (1.0 + std.f64.exp(-x))
+}
+
+/// Vector backend for the gated spectral curve. The host may bind an
+/// accelerator without importing native handles or allocating in a callback.
+pub service VoiceGate {
+    fn apply(level: [f64], depth: [f64], mut result: [f64]) -> bool
+}
+
+pub layer VoiceGate.Scalar: VoiceGate {
+    fn apply(level: [f64], depth: [f64], mut result: [f64]) -> bool {
+        if level.len() != depth.len() || level.len() != result.len() { return false }
+        for i in 0..level.len() { result[i] = voice_swish(level[i]) * depth[i] }
+        true
+    }
+}
+
+// Linked sidechain so stereo position does not move when a consonant crosses
+// a threshold. The two affine inputs of the SwiGLU gate are level excess and
+// the frequency-dependent depth. Coefficients are analytic, not model weights.
+priv fn voice_gains(mut state: VoiceState, powers: [f64]) needs { VoiceGate } fails { media.core.Error } {
+    let o = state.options
+    let floor = fa_db_to_linear(o.threshold - 20.0)
+    let min_gain = fa_db_to_linear(-o.suppress)
+    let hop_seconds = VOICE_H.to_f64() / state.rate.to_f64()
+    let attack = 1.0 - std.f64.exp(-hop_seconds / 0.005)
+    let release = 1.0 - std.f64.exp(-hop_seconds / 0.090)
+    let level: Vec<f64> = Vec.with_capacity(VOICE_H + 1)
+    let cuts: Vec<f64> = Vec.filled(VOICE_H + 1, 0.0)
+    if o.deess != 0.0 {
+        for k in 0..(VOICE_H + 1) {
+            let db = 10.0 * std.f64.log10(std.num.max(1e-24, powers[k]))
+            level.push((db - o.threshold) * 0.25)
+        }
+        if !VoiceGate.apply(level, state.sib, mut cuts) { fail .Unsupported }
+    }
+    for k in 0..(VOICE_H + 1) {
+        let energy = powers[k]
+        let cut = std.num.min(state.sib[k], std.num.max(0.0, cuts[k] * 0.5))
+        let desired = fa_db_to_linear(state.bands[k] - cut)
+        if o.suppress > 0.0 {
+            // Fast downward tracking with a slowly rising noise estimate.
+            // Cap the floor so sustained speech never becomes the noise model.
+            let capped = std.num.min(energy, floor * floor)
+            let speed = if state.hops == 0 { 1.0 } else if capped < state.noise[k] { 0.2 } else { 0.003 }
+            state.noise[k] += speed * (capped - state.noise[k])
+            let wiener = 1.0 - 1.6 * state.noise[k] / (energy + 1e-24)
+            desired *= if energy <= floor * floor { min_gain } else { std.num.max(min_gain, wiener) }
+        }
+        let rate = if state.hops == 0 { 1.0 } else if desired < state.gain[k] { attack } else { release }
+        state.gain[k] += rate * (desired - state.gain[k])
+    }
+}
+
+priv fn voice_render_hop(mut state: VoiceState) -> Vec<Vec<f64>> needs { VoiceGate } fails { media.core.Error } {
+    let spectra: Vec<Vec<media.dsp.Complex>> = []
+    // Coherent sine-window gain is 1 / sin(pi / (2*N)).
+    let scale = 2.0 * std.f64.sin(media.dsp.PI / (2.0 * VOICE_N.to_f64()))
+    let powers: Vec<f64> = Vec.filled(VOICE_H + 1, 0.0)
+    for bank in state.bank {
+        let windowed: Vec<media.dsp.Complex> = Vec.with_capacity(VOICE_N)
+        for i in 0..VOICE_N {
+            windowed.push(media.dsp.Complex.new(bank.input[i] * state.window[i], 0.0))
+        }
+        let spectrum = state.plan.forward(windowed)?
+        for k in 0..(VOICE_H + 1) {
+            // Divide by coherent window gain to obtain a peak amplitude.
+            let p = spectrum[k].norm_sq() * scale * scale
+            powers[k] = std.num.max(powers[k], p)
+        }
+        spectra.push(move spectrum)
+    }
+    voice_gains(mut state, powers)?
+    let result: Vec<Vec<f64>> = []
+    for ch in 0..state.bank.len() {
+        for k in 0..VOICE_N {
+            let idx = if k > VOICE_H { VOICE_N - k } else { k }
+            let weight = 1.0 + state.options.mix * (state.gain[idx] - 1.0)
+            spectra[ch][k] = spectra[ch][k].scale(weight)
+        }
+        let signal = state.plan.inverse(spectra[ch])?
+        let out: Vec<f64> = Vec.filled(VOICE_H, 0.0)
+        for i in 0..VOICE_H {
+            out[i] = state.bank[ch].overlap[i] + signal[i].re * state.window[i]
+            state.bank[ch].overlap[i] = signal[i + VOICE_H].re * state.window[i + VOICE_H]
+            state.bank[ch].input[i] = state.bank[ch].input[i + VOICE_H]
+        }
+        result.push(move out)
+    }
+    state.filled = 0
+    state.hops += 1
+    move result
+}
+
+priv fn voice_emit(
+    mut state: VoiceState, mut out: Vec<media.core.AudioFrame>, limits: media.core.Limits,
+) needs { VoiceGate } fails { media.core.Error } {
+    let block = voice_render_hop(mut state)?
+    if state.hops == 1 { return }
+    let pos = 0u64
+    while pos < VOICE_H && !state.waiting.is_empty() {
+        let n = state.waiting[0].samples[0].len()
+        let take = std.num.min(VOICE_H - pos, state.waiting[0].count - n)
+        for ch in 0..block.len() {
+            for i in pos..(pos + take) {
+                state.waiting[0].samples[ch].push(block[ch][i])
+            }
+        }
+        pos += take
+        if n + take == state.waiting[0].count {
+            let .Some(done) = state.waiting.try_remove(0) else { fail .InvalidArgument }
+            state.buffered -= done.bytes
+            out.push(fa_planar_to_frame(done.samples, state.rate, state.format, state.layout,
+                done.timing, move done.side_data, limits)?)
+        }
+    }
+}
+
+pub fn VoiceState.process_with_gate(
+    mut state: VoiceState, move frame: media.core.AudioFrame, limits: media.core.Limits,
+) -> Vec<media.core.AudioFrame> needs { VoiceGate } fails { media.core.Error } {
+    if state.complete || frame.sample_count == 0 { fail .InvalidArgument }
+    let channels = fa_validate_audio_frame(frame, limits)?.to_u64()
+    if state.rate != 0 && (frame.sample_rate != state.rate || frame.layout != state.layout ||
+        frame.format != state.format) { fail .InvalidArgument }
+    let side = fv2_side_data_bytes_checked(frame.side_data, limits)?
+    let count = frame.sample_count.to_u64()
+    let bytes = fv_checked_add(side, fv_checked_mul(8 * channels, count)?)?
+    let total = fv_checked_add(state.buffered, bytes)?
+    let work = fv_checked_mul(VOICE_N, 128 + 80 * channels)?
+    let budget = fv_checked_add(work, fv_checked_mul(3, total)?)?
+    media.core.check_byte_limit(budget, limits.max_output_bytes)?
+    let src = fa_frame_to_planar(frame, limits)?
+    for plane in src {
+        for sample in plane {
+            if !(sample >= -1e12 && sample <= 1e12) { fail .InvalidArgument }
+        }
+    }
+    if state.rate == 0 { voice_prepare(mut state, frame, channels) }
+    let samples: Vec<Vec<f64>> = []
+    for _ in 0..channels { samples.push(Vec.with_capacity(count)) }
+    state.waiting.push(VoiceRange {
+        count, samples: move samples, timing: frame.timing, side_data: move frame.side_data, bytes
+    })
+    state.buffered = total
+    let out: Vec<media.core.AudioFrame> = []
+    let pos = 0u64
+    while pos < count {
+        let n = std.num.min(VOICE_H - state.filled, count - pos)
+        for ch in 0..channels {
+            for i in 0..n { state.bank[ch].input[VOICE_H + state.filled + i] = src[ch][pos + i] }
+        }
+        state.filled += n
+        pos += n
+        if state.filled == VOICE_H { voice_emit(mut state, mut out, limits)? }
+    }
+    move out
+}
+
+pub fn VoiceState.flush_with_gate(mut state: VoiceState, limits: media.core.Limits) -> Vec<media.core.AudioFrame>
+    needs { VoiceGate } fails { media.core.Error } {
+    let out: Vec<media.core.AudioFrame> = []
+    while !state.waiting.is_empty() {
+        for ch in 0..state.bank.len() {
+            for i in state.filled..VOICE_H { state.bank[ch].input[VOICE_H + i] = 0.0 }
+        }
+        voice_emit(mut state, mut out, limits)?
+    }
+    state.complete = true
+    move out
+}
+
+/// Submit one PCM packet to the built-in spectral processor.
+pub fn VoiceState.process(
+    mut state: VoiceState, move frame: media.core.AudioFrame, limits: media.core.Limits,
+) -> Vec<media.core.AudioFrame> fails { media.core.Error } {
+    provide { VoiceGate.Scalar } { state.process_with_gate(move frame, limits)? }
+}
+
+/// Drain the built-in processor at EOF. Repeated calls are idempotent.
+pub fn VoiceState.flush(mut state: VoiceState, limits: media.core.Limits)
+    -> Vec<media.core.AudioFrame> fails { media.core.Error } {
+    provide { VoiceGate.Scalar } { state.flush_with_gate(limits)? }
+}

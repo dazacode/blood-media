@@ -1,0 +1,65 @@
+/// Two independent hardware JPEG sessions, each with one outstanding frame.
+/// The OS schedules engines. The host makes no assumptions about their count.
+namespace blood_media
+
+priv struct Snapshots {
+    priv interval: u64
+    priv prefix: str
+    priv submitted: u64 = 0
+    priv written: u64 = 0
+    priv slots: Vec<u64> = []
+    priv total: u64 = 0
+}
+
+priv fn studio_close_snapshots(s: Snapshots) needs { Native } {
+    for id in s.slots { Native.close(id) }
+}
+
+priv fn studio_snapshot_finish_one(mut s: Snapshots, limits: media.core.Limits)
+    needs { Studio, Native, std.sys.Fs } fails { media.core.Error } {
+    if s.written >= s.submitted || s.slots.is_empty() { fail .InvalidArgument }
+    let slot = s.slots[s.written % s.slots.len()]
+    let n = Studio.jpeg_size(slot)
+    if n == 0 { fail .Unsupported }
+    media.core.check_byte_limit(n, limits.max_packet_bytes)?
+    if n > limits.max_output_bytes - s.total { fail .LimitExceeded }
+    let bytes = Vec.zeroed_u8(n)
+    if Native.copy_bytes(slot, 0, mut bytes.view_of_mut()) == 0 { fail .Io }
+    let tick = s.written * s.interval
+    let path = "${s.prefix}-$tick.jpg"
+    let file = media.io.fs.FileSink.open(path, .CreateNew, .Some(n))?
+    errdefer studio_discard_snapshot(path)
+    defer file.close_quiet()
+    file.write_all(bytes)?
+    file.flush()?
+    s.total += n
+    s.written += 1
+}
+
+priv fn studio_snapshot_enqueue(
+    mut s: Snapshots, frame: media.core.VideoFrame, tick: u64, limits: media.core.Limits,
+) needs { Studio, Native, std.sys.Fs } fails { media.core.Error } {
+    if s.interval == 0 || tick % s.interval != 0 { return }
+    if frame.format != .Yuv420p || frame.interlaced || frame.planes.len() != 3 || frame.strides.len() != 3 {
+        fail .Unsupported
+    }
+    if s.slots.is_empty() {
+        let tag = std.bytes.load_u32_be(std.bytes.of_str("jpeg"), 0)
+        let full: u32 = if frame.color.range == .Full { 1 } else { 0 }
+        for i in 0u64..2 {
+            let id = Native.encoder(tag, frame.width, frame.height, 30, 1, 1, 0, 255, full)
+            if id == 0 { fail .Unsupported }
+            s.slots.push(id)
+        }
+    }
+    if s.submitted - s.written == s.slots.len() { studio_snapshot_finish_one(mut s, limits)? }
+    let slot = s.slots[s.submitted % s.slots.len()]
+    if Studio.snapshot(slot, frame.planes[0], frame.planes[1], frame.planes[2], frame.strides) == 0 {
+        fail .Unsupported
+    }
+    s.submitted += 1
+}
+
+priv fn studio_discard_snapshot(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return }
+}

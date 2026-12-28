@@ -21,10 +21,13 @@ Package {
         Dep { name: "media.registry" }
     ]
     ffi: Ffi {
-        symbols: ["bmedia_vt_*"]
+        symbols: ["bmedia_vt_*", "bmedia_studio_*", "bmedia_voice_*"]
         macos: Link {
-            c_sources: ["native/session.c"]
-            frameworks: ["VideoToolbox", "CoreVideo", "CoreMedia", "CoreFoundation"]
+            c_sources: ["native/session.c", "native/isolation.c", "native/studio.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["VideoToolbox", "CoreVideo", "CoreMedia", "CoreFoundation",
+                "AudioToolbox", "Accelerate", "Foundation", "Vision", "CoreImage", "CoreGraphics",
+                "Metal", "MetalPerformanceShaders", "IOSurface", "CoreML"]
         }
     }
 }

@@ -1,0 +1,201 @@
+/// A clocked push/pull adapter for synchronous effect graphs. Each input
+/// batch gets a single traversal. The producer transfers ownership and
+/// preview, scope and encoder consumers may borrow the cached result until
+/// the next tick. The normal Executor handles look-ahead and rate changes.
+namespace media.filter
+
+priv struct LiveBatch {
+    priv tick: u64
+    priv bytes: u64
+    priv frames: Vec<media.core.Frame>
+}
+
+pub struct LiveGraph {
+    priv inputs: Vec<ExternalPad>
+    priv outputs: Vec<ExternalPad>
+    priv executor: Executor
+    priv handler: StandardHandler
+    priv last: Option<u64> = .None
+    priv delay: u64
+    // Rotate queue slots without moving a delay window full of frame owners on every tick.
+    priv pending: std.VecDeque<LiveBatch>
+    priv bytes: u64 = 0
+    priv current: Vec<LiveBatch>
+    priv ended: bool = false
+    priv failed: bool = false
+}
+
+/// The portable set followed by hosts that deliver one video frame per tick.
+pub fn is_realtime_video(name: str) -> bool {
+    match name {
+        "temporaldenoise" | "clarity" | "fir15x9" | "autohdr" | "portrait" | "autoframe"
+        | "stabilize" | "orient" | "edgescale" | "colorscope" | "format" | "scale"
+        | "crop" | "pad" | "unsharp" | "filmgrain" | "lut1d" | "lut3d" | "colorspace"
+        | "tonemap" | "hflip" | "vflip" | "transpose" | "deband" | "nlmeans" => true
+        _ => false
+    }
+}
+
+/// Use labeled external pads, e.g. `[camera]temporaldenoise,colorscope[program]`.
+/// Input order and output indices follow the resolved graph. Set delay to 0
+/// for no queueing, or a positive number of source ticks for a broadcast delay.
+pub fn LiveGraph.new(spec: str, delay: u32, limits: media.core.Limits) -> LiveGraph fails { media.core.Error } {
+    let resolved = parse_filter_graph(spec, limits)?.resolve(limits)?
+    if resolved.inputs.is_empty() || resolved.outputs.is_empty() { fail .InvalidArgument }
+    for node in resolved.graph.nodes {
+        if !(is_realtime_video(node.filter_name) || node.filter_name is "null" | "split" | "autoswitch"
+            | "anull" | "asplit" | "volume" | "equalizer" | "acompressor" | "pan") { fail .Unsupported }
+        if node.filter_name == "autoswitch" && node.inputs.len() != 2 { fail .InvalidArgument }
+    }
+    if delay.to_u64() >= limits.max_interleave_packets { fail .LimitExceeded }
+    let executor = Executor.new(resolved.graph, limits)?
+    let unbound_inputs = 0u64
+    let unbound_outputs = 0u64
+    for meta in executor.meta {
+        for linked in meta.input_linked { if !linked { unbound_inputs += 1 } }
+        for linked in meta.output_linked { if !linked { unbound_outputs += 1 } }
+    }
+    if unbound_inputs != resolved.inputs.len() || unbound_outputs != resolved.outputs.len() {
+        fail .InvalidArgument
+    }
+    LiveGraph {
+        inputs: move resolved.inputs, outputs: move resolved.outputs, executor: move executor
+        handler: StandardHandler.new(), delay: delay.to_u64(), pending: std.VecDeque.new(), current: []
+    }
+}
+
+pub fn LiveGraph.inputs(graph: LiveGraph) -> [ExternalPad] { graph.inputs.view_of() }
+pub fn LiveGraph.outputs(graph: LiveGraph) -> [ExternalPad] { graph.outputs.view_of() }
+
+priv fn live_tick_bytes(frame: media.core.Frame, limits: media.core.Limits) -> u64 fails { media.core.Error } {
+    match frame {
+        .Video(v) => {
+            let _ = fv2_validate_any_frame(v, limits)?
+            let _ = fv2_side_data_bytes_checked(v.side_data, limits)?
+            fv_frame_bytes(v.planes, v.side_data)?
+        }
+        .Audio(a) => {
+            let _ = fa_validate_audio_frame(a, limits)?
+            let _ = fv2_side_data_bytes_checked(a.side_data, limits)?
+            fv_frame_bytes(a.planes, a.side_data)?
+        }
+        .Subtitle(_) => fail .Unsupported
+    }
+}
+
+priv fn live_process_tick(
+    mut graph: LiveGraph, tick: u64, move batch: Vec<media.core.Frame>,
+) fails { media.core.Error } {
+    let i = 0u64
+    for frame in move batch {
+        let pad = graph.inputs[i]
+        graph.executor.push_frame(pad.node_id, pad.pad_index, move frame)?
+        i += 1
+    }
+    let _ = graph.executor.run_with(mut graph.handler, graph.executor.max_steps)?
+    let frames: Vec<media.core.Frame> = []
+    let bytes = 0u64
+    for pad in graph.outputs {
+        let .Some(frame) = graph.executor.pull_frame(pad.node_id, pad.pad_index) else { fail .Unsupported }
+        if graph.executor.pull_frame(pad.node_id, pad.pad_index).is_some() { fail .Unsupported }
+        bytes = fv_checked_add(bytes, live_tick_bytes(frame, graph.executor.limits)?)?
+        frames.push(move frame)
+    }
+    let budget = fv_checked_add(graph.bytes, bytes)?
+    media.core.check_byte_limit(budget, graph.executor.limits.max_output_bytes)?
+    graph.pending.push_back(LiveBatch { tick, bytes, frames: move frames })
+    graph.bytes = budget
+    graph.last = .Some(tick)
+}
+
+priv fn live_advance(mut graph: LiveGraph) -> bool {
+    graph.current.clear()
+    let .Some(ready) = graph.pending.pop_front() else { return false }
+    graph.bytes -= ready.bytes
+    graph.current.push(move ready)
+    true
+}
+
+/// Change a labeled 1D curve between ticks. Identify the filter by the
+/// instance in the graph spec, e.g. lut1d@camera. Delay-queued frames retain
+/// the old grade. Initialize the node with its first frame before editing.
+pub fn LiveGraph.set_lut1d(
+    mut graph: LiveGraph, instance: str, data: str,
+) fails { media.core.Error } {
+    if graph.ended || graph.failed || instance.is_empty() { fail .InvalidArgument }
+    let id: Option<u32> = .None
+    for node in graph.executor.nodes {
+        if node.label == instance && node.filter_name == "lut1d" {
+            if id.is_some() { fail .InvalidArgument }
+            id = .Some(node.node_id)
+        }
+    }
+    let .Some(index) = id else { fail .InvalidArgument }
+    graph.handler.set_lut1d(index, data, graph.executor.limits)?
+}
+
+/// Process a strictly increasing source tick. False means the configured
+/// delay is still filling. Reset after a discontinuity or processing error.
+pub fn LiveGraph.process(
+    mut graph: LiveGraph, tick: u64, move batch: Vec<media.core.Frame>,
+) -> bool fails { media.core.Error } {
+    if graph.ended || graph.failed || batch.len() != graph.inputs.len() ||
+       (graph.last is .Some(last) && tick <= last) { fail .InvalidArgument }
+    let cost = 0u64
+    for item in batch {
+        cost = fv_checked_add(cost, live_tick_bytes(item, graph.executor.limits)?)?
+    }
+    media.core.check_byte_limit(cost, graph.executor.limits.max_output_bytes)?
+    graph.current.clear()
+    try { live_process_tick(mut graph, tick, move batch)? } catch {
+        e => { graph.failed = true; fail e }
+    }
+    if graph.pending.len() <= graph.delay { return false }
+    live_advance(mut graph)
+}
+
+/// Read the same output as many times as desired. Borrowing does not clone
+/// PCM or pixel planes. Blood ends the borrow before the next mutation.
+pub fn LiveGraph.output(graph: LiveGraph, index: u32) -> Option<view media.core.Frame> {
+    if graph.current.is_empty() { return .None }
+    graph.current[0].frames.get_view(index.to_u64())
+}
+
+pub fn LiveGraph.output_tick(graph: LiveGraph) -> Option<u64> {
+    if graph.current.is_empty() { .None } else { .Some(graph.current[0].tick) }
+}
+
+/// Transfer ownership after all preview and analysis readers are done.
+pub fn LiveGraph.take(mut graph: LiveGraph) -> Vec<media.core.Frame> {
+    let .Some(item) = graph.current.try_remove(0) else { return [] }
+    move item.frames
+}
+
+/// Drain one tick on each call at EOF. Original media PTS stay synchronized.
+pub fn LiveGraph.drain(mut graph: LiveGraph) -> bool fails { media.core.Error } {
+    if graph.failed { fail .InvalidArgument }
+    graph.ended = true
+    live_advance(mut graph)
+}
+
+/// Reset after changing the camera or seeking. Drop delayed ticks, timing
+/// history and node-local analysis before accepting a new source.
+pub fn LiveGraph.reset(mut graph: LiveGraph) {
+    graph.pending.clear()
+    graph.current.clear()
+    graph.bytes = 0
+    graph.ended = false
+    graph.failed = false
+    graph.last = .None
+    graph.handler.reset()
+    for node in mut graph.executor.nodes {
+        node.processed_count = 0
+        node.eof = false
+        for pad in mut node.inputs { pad.frames.clear(); pad.eof = false }
+        for pad in mut node.outputs { pad.frames.clear(); pad.eof = false }
+    }
+    for meta in mut graph.executor.meta {
+        meta.started_pts = .None
+        meta.flushed = false
+    }
+}

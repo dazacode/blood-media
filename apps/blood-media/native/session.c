@@ -1,5 +1,6 @@
 // Framework bindings for the standard macOS CLI. Only owned CoreMedia objects
-// survive a call. The synchronous interface has one outstanding sample per session.
+// survive a call. Encoders permit one outstanding sample per session. The CLI can overlap
+// two JPEG snapshots without exposing an input-plane borrow to a callback.
 #include <VideoToolbox/VideoToolbox.h>
 #include <pthread.h>
 #include <string.h>
@@ -7,7 +8,7 @@
 typedef struct {
     uint64_t id;
     size_t width, height;
-    bool alpha, full_range, p210;
+    bool alpha, full_range, p210, jpeg, pending;
     VTCompressionSessionRef encoder;
     VTDecompressionSessionRef decoder;
     CMVideoFormatDescriptionRef format;
@@ -171,7 +172,8 @@ static bool create_encoder(Session *s, uint32_t codec, uint32_t num, uint32_t de
     CFDictionaryRef spec = dictionary(kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
                                       kCFBooleanTrue);
     // Upload layouts from Driver.encoder: video NV12, JPEG NV12, NV12 + A, P210.
-    s->full_range = codec == kCMVideoCodecType_JPEG && layout == 1;
+    s->jpeg = codec == kCMVideoCodecType_JPEG;
+    s->full_range = s->jpeg && layout == 1;
     s->alpha = layout == 2;
     s->p210 = layout == 3;
     if (layout > 3 || (s->p210 && !prores(codec))) {
@@ -309,15 +311,28 @@ static bool transfer(Session *s, CVPixelBufferRef image, uint8_t *y, uint8_t *u,
     return !CVPixelBufferUnlockBaseAddress(image, flags) && ok;
 }
 
-// Return the packet length shifted left one bit, with the sync flag in bit 0.
-uint64_t bmedia_vt_encode(uint64_t id, const uint8_t *y, size_t ny, const uint8_t *u, size_t nu,
-                          const uint8_t *v, size_t nv, const uint8_t *alpha, size_t na,
-                          const uint64_t *strides, size_t count) {
+// Completion synchronizes with encoded() before the host can see a sample.
+// A second submission to an occupied slot is always rejected.
+static uint64_t complete(Session *s) {
+    if (!s || !s->pending || VTCompressionSessionCompleteFrames(s->encoder, kCMTimeInvalid)) return 0;
+    s->pending = false;
+    if (!s->sample) return 0;
+    CMBlockBufferRef data = CMSampleBufferGetDataBuffer(s->sample);
+    if (!data) return 0;
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(s->sample, false);
+    bool sync = !attachments || !CFArrayGetCount(attachments) ||
+        !CFDictionaryContainsKey(CFArrayGetValueAtIndex(attachments, 0), kCMSampleAttachmentKey_NotSync);
+    return ((uint64_t)CMBlockBufferGetDataLength(data) << 1) | sync;
+}
+
+static uint64_t submit(uint64_t id, const uint8_t *y, size_t ny, const uint8_t *u, size_t nu,
+                       const uint8_t *v, size_t nv, const uint8_t *alpha, size_t na,
+                       const uint64_t *strides, size_t count, bool defer_jpeg) {
     uint64_t result = 0;
     CVPixelBufferRef image = NULL;
     pthread_mutex_lock(&mutex);
     Session *s = lookup(id);
-    if (!s || !s->encoder || !strides || count != (s->alpha ? 4 : 3)) goto done;
+    if (!s || !s->encoder || s->pending || (defer_jpeg && !s->jpeg) || !strides || count != (s->alpha ? 4 : 3)) goto done;
     size_t row_bytes = s->width * (s->p210 ? 2 : 1);
     size_t chroma_rows = s->height / (s->p210 ? 1 : 2);
     if ((s->alpha && (!alpha || strides[3] < s->width || na / s->height < strides[3])) ||
@@ -329,23 +344,38 @@ uint64_t bmedia_vt_encode(uint64_t id, const uint8_t *y, size_t ny, const uint8_
     if (!pool || CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &image) ||
         !transfer(s, image, (uint8_t *)y, (uint8_t *)u, (uint8_t *)v,
                   strides[0], strides[1], strides[2], (uint8_t *)alpha, s->alpha ? strides[3] : 0, true)) goto done;
-    if (VTCompressionSessionEncodeFrame(s->encoder, image, s->next, s->duration, NULL, NULL, NULL) ||
-        VTCompressionSessionCompleteFrames(s->encoder, kCMTimeInvalid) || !s->sample) goto done;
+    if (VTCompressionSessionEncodeFrame(s->encoder, image, s->next, s->duration, NULL, NULL, NULL)) goto done;
+    s->pending = true;
     s->next = CMTimeAdd(s->next, s->duration);
-    CMBlockBufferRef data = CMSampleBufferGetDataBuffer(s->sample);
-    if (!data) goto done;
-    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(s->sample, false);
-    bool sync = !attachments || !CFArrayGetCount(attachments) ||
-        !CFDictionaryContainsKey(CFArrayGetValueAtIndex(attachments, 0), kCMSampleAttachmentKey_NotSync);
-    result = ((uint64_t)CMBlockBufferGetDataLength(data) << 1) | sync;
+    result = defer_jpeg ? 1 : complete(s);
 done:
     if (image) CVPixelBufferRelease(image);
     pthread_mutex_unlock(&mutex);
     return result;
 }
 
+// Return the packet length shifted left one bit, with the sync flag in bit 0.
+uint64_t bmedia_vt_encode(uint64_t id, const uint8_t *y, size_t ny, const uint8_t *u, size_t nu,
+                          const uint8_t *v, size_t nv, const uint8_t *alpha, size_t na,
+                          const uint64_t *strides, size_t count) {
+    return submit(id, y, ny, u, nu, v, nv, alpha, na, strides, count, false);
+}
+
+uint32_t bmedia_vt_snapshot(uint64_t id, const uint8_t *y, size_t ny, const uint8_t *u, size_t nu,
+                            const uint8_t *v, size_t nv, const uint64_t *strides, size_t count) {
+    return submit(id, y, ny, u, nu, v, nv, NULL, 0, strides, count, true) != 0;
+}
+
+uint64_t bmedia_vt_snapshot_size(uint64_t id) {
+    pthread_mutex_lock(&mutex);
+    Session *s = lookup(id);
+    uint64_t size = s && s->jpeg ? complete(s) >> 1 : 0;
+    pthread_mutex_unlock(&mutex);
+    return size;
+}
+
 static CFDataRef atom(Session *s) {
-    if (!s || !s->sample || !s->atom) return NULL;
+    if (!s || s->pending || !s->sample || !s->atom) return NULL;
     CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(s->sample);
     CFDictionaryRef atoms = CMFormatDescriptionGetExtension(format,
         kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
@@ -371,7 +401,7 @@ uint32_t bmedia_vt_copy_bytes(uint64_t id, uint32_t extra, uint8_t *dst, size_t 
             memcpy(dst, CFDataGetBytePtr(data), length);
             ok = true;
         }
-    } else if (s && s->sample) {
+    } else if (s && !s->pending && s->sample) {
         CMBlockBufferRef bytes = CMSampleBufferGetDataBuffer(s->sample);
         ok = bytes && length == CMBlockBufferGetDataLength(bytes) &&
              !CMBlockBufferCopyDataBytes(bytes, 0, length, dst);

@@ -1,0 +1,53 @@
+/// Nonseekable adapters shared by remux, HLS and studio commands.
+namespace blood_media
+
+priv const CLI_STDIN_CHUNK: u64 = 65_536
+
+priv fn cli_stream_position() -> Shared<Mutex<u64>> {
+    Shared.new_mutex<u64>(0)
+}
+
+priv fn cli_stream_read(
+    mut pos: u64,
+    max_bytes: u64,
+    mut into: std.bytes.Bytes,
+) -> u64 needs { std.sys.Stdio } fails { media.core.Error } {
+    if max_bytes == 0 {
+        return 0
+    }
+    let step = if max_bytes < CLI_STDIN_CHUNK { max_bytes } else { CLI_STDIN_CHUNK }
+    let got = try { std.sys.Stdio.read_in_max(mut into, step)? } catch { e => fail media.io.fs.map_io_error(e) }
+    pos += got
+    got
+}
+
+/// Provides `media.io.Source` backed by standard input (`-i -` / `-i pipe:0`).
+priv layer CliStdin(): media.io.Source needs { std.sys.Stdio } {
+    let pos: Shared<Mutex<u64>> = cli_stream_position()
+    fn read_some(max_bytes: u64, mut into: std.bytes.Bytes) -> u64 fails { media.core.Error } {
+        Shared.with_mutex(pos) { p => cli_stream_read(mut p, max_bytes, mut into)? }
+    }
+    fn seek(_anchor: media.io.SeekFrom) -> u64 fails { media.core.Error } {
+        fail .Unsupported
+    }
+    fn size() -> Option<u64> {
+        .None
+    }
+    fn position() -> u64 {
+        Shared.with_mutex(pos) { p => p }
+    }
+}
+
+priv fn cli_is_stdin_path(path: str) -> bool { path is "-" | "pipe:0" }
+
+priv fn cli_is_stdout_path(path: str) -> bool { path is "-" | "pipe:1" }
+
+/// Forward binary frames immediately. A closed reader produces a normal
+/// media error and runs deferred session / recording cleanup.
+priv layer StudioOutput(): media.io.Sink needs { std.sys.Stdio } {
+    fn write_all(bytes: [u8]) fails { media.core.Error } {
+        try { std.sys.Stdio.write_out_no_sigpipe(bytes)? } catch { e => fail media.io.fs.map_io_error(e) }
+    }
+    fn seek(_offset: media.io.SeekFrom) -> u64 fails { media.core.Error } { fail .Unsupported }
+    fn flush() fails { media.core.Error } {}
+}

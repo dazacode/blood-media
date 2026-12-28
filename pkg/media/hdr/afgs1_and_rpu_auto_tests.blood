@@ -445,3 +445,20 @@ test "fuzz rpu_auto parser and adjuster never traps" (seed: u64, mut random: std
     let _ = try { let _ = adjust_dv_rpu_auto(data, RpuL5Adjustment { mode: .Crop, top: 10 }, lim)?; true } catch { e => !is_afgs_err(e) }
     assert true
 }
+
+test "AV1 luma pattern holds valid overlapping windows at partial block edges" {
+    let lim = media.core.Limits.default()
+    let a = av1_luma_grain_pattern(65, 33, 123, lim)?
+    assert a.len() == 82 * 73 + 6
+    for y in a[0..(82 * 73)] { assert y >= -128 && y <= 127 }
+    for off in a[(82 * 73)..a.len()] {
+        let k = off.to_u64()
+        assert k % 82 >= 9 && k % 82 <= 39 && k / 82 >= 9 && k / 82 <= 39
+        assert k + 33 * 82 + 33 < 82 * 73
+    }
+    let _ = av1_luma_grain_pattern(1, 1, 0, lim)?
+    assert (try av1_luma_grain_pattern(0, 32, 0, lim)).is_err()
+    let small = lim
+    small.max_frame_bytes = 8192
+    assert (try av1_luma_grain_pattern(16, 16, 1, small)).is_err()
+}

@@ -1,9 +1,15 @@
 /// `StandardHandler`: unified stateful `Handler` delegating builtins to `BuiltinHandler` first
-/// and dispatching all 25 Wave 3 video, metric, audio, and spatial filters (plus aliases).
+/// and dispatching video, metric, audio, and spatial filters.
 namespace media.filter
 
 priv enum FstdNodeState {
     Empty
+    Live(LiveVideo)
+    Switch {
+        director: SceneDirector
+        pad0: Vec<media.core.VideoFrame>
+        pad1: Vec<media.core.VideoFrame>
+    }
     Fps(FpsState)
     Overlay {
         options: OverlayOptions
@@ -43,6 +49,7 @@ priv enum FstdNodeState {
     FilmGrain(FilmGrainState)
     Subtitles(SubtitlesState)
     Atempo(AtempoState)
+    Voice(VoiceState)
     Scale(ScaleCache)
     ColorSpace(ColorSpaceCache)
     ToneMap(ToneMapCache)
@@ -195,19 +202,22 @@ pub fn is_builtin_filter(name: str) -> bool {
     }
 }
 
-/// Returns `true` when `name` is one of the 25 Wave 3 filters (or `format`/`hflip`/`vflip`/`afir` alias).
+/// Returns `true` when `name` is a standard filter or alias.
 pub fn is_standard_filter(name: str) -> bool {
     match name {
-        // Video (17 + 3 aliases)
+        // Video
         "scale" | "format" | "crop" | "pad" | "transpose" | "hflip" | "vflip"
         | "fps" | "overlay" | "colorspace" | "tonemap" | "lut3d" | "testsrc"
         | "bwdif" | "deband" | "unsharp" | "nlmeans" | "filmgrain" | "subtitles" | "dv_convert"
-        // Metrics (3)
+        | "temporaldenoise" | "clarity" | "fir15x9" | "autohdr" | "lut1d"
+        | "portrait" | "autoframe" | "stabilize" | "orient" | "edgescale"
+        | "colorscope" | "autoswitch"
+        // Metrics
         | "psnr" | "ssim" | "xpsnr"
-        // Audio & spatial (13 + 1 alias)
+        // Audio & spatial
         | "aresample" | "volume" | "loudnorm" | "ebur128" | "pan" | "equalizer"
         | "acompressor" | "atempo" | "convolver" | "afir" | "binaural" | "iamf_render"
-        | "ambi_rotate" | "sine" => true
+        | "ambi_rotate" | "sine" | "broadcast" | "speechgate" => true
         _ => false
     }
 }
@@ -656,7 +666,17 @@ impl Handler for StandardHandler {
                 handler.states[slot] = .ToneMap(move tc)
                 StepOutput.single(.Video(move out))
             }
-            "lut3d" => {
+            "temporaldenoise" | "clarity" | "fir15x9" | "autohdr"
+            | "portrait" | "autoframe" | "stabilize" | "orient"
+            | "edgescale" | "colorscope" => {
+                let vf = fstd_expect_video(move frame)?
+                fstd_live_video(mut handler, context, move vf)?
+            }
+            "autoswitch" => {
+                let vf = fstd_expect_video(move frame)?
+                fstd_live_switch(mut handler, context, move vf)?
+            }
+            "lut1d" | "lut3d" => {
                 fstd_expect_pad0(context)?
                 let vf = fstd_expect_video(move frame)?
                 let (slot, st) = fstd_take_state(mut handler, context.node_id)
@@ -664,7 +684,9 @@ impl Handler for StandardHandler {
                     .Lut3d { lut, interpolation } => (move lut, interpolation)
                     .Empty => {
                         let opts = parse_lut3d_args(context.args)?
-                        (media.color.parse_cube(opts.data, context.limits)?, opts.interpolation)
+                        let parsed = media.color.parse_cube(opts.data, context.limits)?
+                        if context.filter_name == "lut1d" && parsed is .ThreeD(_) { fail .InvalidArgument }
+                        (move parsed, opts.interpolation)
                     }
                     other => {
                         handler.states[slot] = move other
@@ -1042,6 +1064,26 @@ impl Handler for StandardHandler {
                 let opts = parse_dv_convert_args(context.args)?
                 StepOutput.single(.Video(apply_dv_convert(vf, opts, context.limits)?))
             }
+            "broadcast" | "speechgate" => {
+                fstd_expect_pad0(context)?
+                let af = fstd_expect_audio(move frame)?
+                let (slot, st) = fstd_take_state(mut handler, context.node_id)
+                let voice = match st {
+                    .Voice(s) => move s
+                    .Empty => VoiceState.new(parse_voice_args(context.args, context.filter_name == "speechgate")?, context.limits)?
+                    other => {
+                        handler.states[slot] = move other
+                        fail .InvalidArgument
+                    }
+                }
+                let emitted = try {
+                    voice.process(move af, context.limits)?
+                } catch {
+                    e => { handler.states[slot] = .Voice(move voice); fail e }
+                }
+                handler.states[slot] = .Voice(move voice)
+                fstd_wrap_audio_vec(move emitted)
+            }
             "atempo" => {
                 fstd_expect_pad0(context)?
                 let af = fstd_expect_audio(move frame)?
@@ -1105,6 +1147,11 @@ impl Handler for StandardHandler {
         }
         let st = std.mem.replace(mut handler.states[slot], .Empty)
         match st {
+            .Switch { pad0, pad1, .. } => {
+                // Require one backup per tick. Reject unmatched input at EOF.
+                if !pad0.is_empty() || !pad1.is_empty() { fail .InvalidArgument }
+                StepOutput.empty()
+            }
             .Fps(fps_st) => {
                 let out = try {
                     fps_st.flush(context.limits)?
@@ -1193,6 +1240,13 @@ impl Handler for StandardHandler {
                 }
                 handler.states[slot] = .Bwdif(move bw)
                 fstd_wrap_video_vec(move flushed)
+            }
+            .Voice(voice) => {
+                let drained = try { voice.flush(context.limits)? } catch {
+                    e => { handler.states[slot] = .Voice(move voice); fail e }
+                }
+                handler.states[slot] = .Voice(move voice)
+                fstd_wrap_audio_vec(move drained)
             }
             .Atempo(at) => {
                 let flushed = try {

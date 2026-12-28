@@ -1,0 +1,279 @@
+/// Per-frame color histograms and live scene decisions. No pending readback
+/// or unbounded frame history. ROIs are in source-pixel coordinates.
+namespace media.filter
+
+@derive(Copy, Eq, Show)
+pub struct ScopeRegion {
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+}
+
+priv fn live_roi_option(mut roi: ScopeRegion, arg: Arg) fails { media.core.Error } {
+    match arg.key {
+        .Some("x") => roi.x = fv_parse_u32(arg.value)?
+        .Some("y") => roi.y = fv_parse_u32(arg.value)?
+        .Some("w") => roi.width = fv_parse_u32(arg.value)?
+        .Some("h") => roi.height = fv_parse_u32(arg.value)?
+        _ => fail .InvalidArgument
+    }
+}
+
+pub fn parse_scope_args(args: [Arg]) -> ScopeRegion fails { media.core.Error } {
+    let roi = ScopeRegion {}
+    for arg in args { live_roi_option(mut roi, arg)? }
+    roi
+}
+
+/// Expand zero extents to the frame edge. Validate before passing an ROI
+/// to a host processor so portable and native scopes use identical bounds.
+pub fn ScopeRegion.resolve(
+    roi: ScopeRegion, frame: media.core.VideoFrame,
+) -> ScopeRegion fails { media.core.Error } {
+    if roi.x >= frame.width || roi.y >= frame.height { fail .InvalidArgument }
+    let w = frame.width - roi.x
+    let h = frame.height - roi.y
+    if roi.width > w || roi.height > h { fail .InvalidArgument }
+    ScopeRegion {
+        width: if roi.width == 0 { w } else { roi.width }
+        height: if roi.height == 0 { h } else { roi.height }
+        ..roi
+    }
+}
+
+/// RGB channels in order. Each code pair (0,1), (2,3), ..., (254,255)
+/// contributes to a bin. Values are counts, not normalized densities.
+pub struct ColorScope {
+    pub roi: ScopeRegion
+    pub bins: Vec<u32>
+    pub pixels: u64
+}
+
+pub fn measure_scope(
+    frame: media.core.VideoFrame, area: ScopeRegion, limits: media.core.Limits,
+) -> ColorScope fails { media.core.Error } {
+    let _ = fv2_validate_any_frame(frame, limits)?
+    let roi = area.resolve(frame)?
+    let pixels = roi.width.to_u64() * roi.height.to_u64()
+    if pixels > std.u32.MAX.to_u64() { fail .LimitExceeded }
+    media.core.check_byte_limit(1536, limits.max_output_bytes)?
+    let bins: Vec<u32> = Vec.filled(384, 0)
+    if frame.format == .Rgb24 {
+        live_bins(mut bins, frame.planes[0], frame.strides[0], roi)
+    } else {
+        let rgb = media.color.convert_frame(frame, media.color.ConvertConfig {
+            width: frame.width, height: frame.height, format: .Rgb24, dither: .None
+            src_color: frame.color
+            dst_color: media.core.ColorDescriptor {
+                primaries: frame.color.primaries, transfer: frame.color.transfer, space: .Rgb, range: .Full
+            }
+        }, limits)?
+        live_bins(mut bins, rgb.planes[0], rgb.strides[0], roi)
+    }
+    ColorScope { roi, pixels, bins: move bins }
+}
+
+priv fn live_bins(mut bins: [u32], rgb: [u8], stride: u64, roi: ScopeRegion) {
+    for y in roi.y..(roi.y + roi.height) {
+        let row = y.to_u64() * stride
+        for x in roi.x..(roi.x + roi.width) {
+            let at = row + x.to_u64() * 3
+            bins[rgb[at].to_u64() / 2] += 1
+            bins[128 + rgb[at + 1].to_u64() / 2] += 1
+            bins[256 + rgb[at + 2].to_u64() / 2] += 1
+        }
+    }
+}
+
+priv fn live_analysis_budget(
+    frame: media.core.VideoFrame, tag: str, len: u64, limits: media.core.Limits,
+) fails { media.core.Error } {
+    let sd = fv2_side_data_bytes_checked(frame.side_data, limits)?
+    if frame.side_data.len() >= limits.max_side_data_items { fail .LimitExceeded }
+    let total = fv_checked_add(sd, fv_checked_add(tag.len(), len)?)?
+    media.core.check_byte_limit(total, limits.max_side_data_bytes)?
+    let _ = fv2_check_output_budget(fv_frame_bytes(frame.planes, [])?, total, limits)?
+}
+
+/// Attach 384 LE u32 bins to the incoming frame and retain its original planes.
+pub fn apply_scope(
+    move frame: media.core.VideoFrame, roi: ScopeRegion, limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    let tag = "blood-media.scope.rgb128.le32"
+    live_analysis_budget(frame, tag, 1536, limits)?
+    let scope = measure_scope(frame, roi, limits)?
+    let data = Vec.zeroed_u8(1536)
+    for i in 0u64..384 { std.bytes.store_u32_le_slice(mut data, i * 4, scope.bins[i]) }
+    frame.side_data.push(media.core.SideData { kind: .Opaque, tag, data: move data })
+    frame
+}
+
+@derive(Copy, Eq, Show)
+pub enum SceneTrigger {
+    Dark
+    Frozen
+    Flash
+    Cut
+    Hud
+    Any
+}
+
+@derive(Copy, Show)
+pub struct SceneOptions {
+    pub trigger: SceneTrigger = .Any
+    pub roi: ScopeRegion = ScopeRegion {}
+    pub dark: u8 = 24
+    pub change: u8 = 40
+    pub idle: u32 = 60
+    pub hold: u32 = 12
+}
+
+pub fn parse_scene_args(args: [Arg]) -> SceneOptions fails { media.core.Error } {
+    let opts = SceneOptions {}
+    for arg in args {
+        match arg.key {
+            .Some("on") => opts.trigger = match arg.value {
+                "dark" => .Dark
+                "frozen" => .Frozen
+                "flash" => .Flash
+                "cut" => .Cut
+                "hud" => .Hud
+                "any" => .Any
+                _ => fail .InvalidArgument
+            }
+            .Some("dark") => opts.dark = fv2_parse_u8(arg.value)?
+            .Some("change") => opts.change = live_int(arg.value, 1, 255)?.to_u8()
+            .Some("idle") => opts.idle = live_int(arg.value, 1, 36_000)?
+            .Some("hold") => opts.hold = live_int(arg.value, 1, 36_000)?
+            _ => live_roi_option(mut opts.roi, arg)?
+        }
+    }
+    opts
+}
+
+@derive(Copy, Show)
+pub struct SceneReport {
+    pub mean: f64
+    pub difference: f64
+    pub roi_difference: f64
+    pub dark: bool
+    pub frozen: bool
+    pub flash: bool
+    pub cut: bool
+    pub hud: bool
+    pub use_backup: bool
+    pub switched: bool
+}
+
+/// A causal scene director. Hold time avoids oscillating on one-frame events.
+pub struct SceneDirector {
+    priv options: SceneOptions
+    priv previous: Option<Preview> = .None
+    priv last_mean: f64 = 0.0
+    priv idle_frames: u32 = 0
+    priv remaining: u32 = 0
+}
+
+pub fn SceneDirector.new(options: SceneOptions) -> SceneDirector fails { media.core.Error } {
+    if options.change == 0 || options.idle == 0 || options.hold == 0 { fail .InvalidArgument }
+    SceneDirector { options }
+}
+
+pub fn SceneDirector.reset(mut state: SceneDirector) {
+    state = SceneDirector { options: state.options }
+}
+
+/// Analyze a frame, without assuming a particular host scene collection.
+pub fn SceneDirector.observe(
+    mut state: SceneDirector, frame: media.core.VideoFrame, limits: media.core.Limits,
+) -> SceneReport fails { media.core.Error } {
+    let lay = live_validate(frame, limits)?
+    let roi = state.options.roi.resolve(frame)?
+    let cur = live_preview(frame, lay, limits)?
+    let count = cur.data.len()
+    let total = 0u64
+    let diff = 0u64
+    let local = 0u64
+    let inside = 0u64
+    let valid = state.previous is .Some(old) && live_preview_matches(cur, old)
+    let x0 = roi.x.to_u64() / cur.step
+    let x1 = (roi.x + roi.width - 1).to_u64() / cur.step
+    let y0 = roi.y.to_u64() / cur.step
+    let y1 = (roi.y + roi.height - 1).to_u64() / cur.step
+    for v in cur.data { total += v.to_u64() }
+    if valid && state.previous is .Some(prev) {
+        for i in 0u64..count {
+            let d = live_abs(cur.data[i], prev.data[i])
+            diff += d
+            let x = i % cur.w
+            let y = i / cur.w
+            if x >= x0 && x <= x1 && y >= y0 && y <= y1 {
+                local += d
+                inside += 1
+            }
+        }
+    }
+    let mean = total.to_f64() / count.to_f64()
+    let delta = diff.to_f64() / count.to_f64()
+    let roi_delta = local.to_f64() / std.num.max(inside, 1u64).to_f64()
+    let options = state.options
+    let dark = mean <= options.dark.to_f64()
+    let same = valid && delta < 1.0
+    state.idle_frames = if same { std.num.min(state.idle_frames, options.idle - 1) + 1 } else { 0 }
+    let frozen = state.idle_frames >= options.idle
+    let threshold = options.change.to_f64()
+    let flash = valid && mean - state.last_mean >= threshold && mean >= 180.0
+    let cut = valid && delta >= threshold && !flash
+    let hud = valid && roi_delta >= threshold && roi_delta > delta * 2.0
+    let trigger = match options.trigger {
+        .Dark => dark
+        .Frozen => frozen
+        .Flash => flash
+        .Cut => cut
+        .Hud => hud
+        .Any => dark || frozen || flash || cut || hud
+    }
+    let was_backup = state.remaining > 0 && valid
+    if !valid { state.remaining = 0 }
+    if trigger { state.remaining = options.hold }
+    else if state.remaining > 0 { state.remaining -= 1 }
+    let use_backup = state.remaining > 0
+    state.last_mean = mean
+    state.previous = .Some(move cur)
+    SceneReport {
+        mean, difference: delta, roi_difference: roi_delta
+        dark, frozen, flash, cut, hud, use_backup, switched: was_backup != use_backup
+    }
+}
+
+/// Switch frame-synchronous feeds. The selected source owns the pixels, color
+/// descriptor and side data. The program clock always belongs to the primary.
+pub fn SceneDirector.select(
+    mut state: SceneDirector, move primary: media.core.VideoFrame,
+    move backup: media.core.VideoFrame, limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    if primary.width != backup.width || primary.height != backup.height ||
+       primary.format != backup.format || primary.color != backup.color ||
+       primary.interlaced != backup.interlaced || primary.top_field_first != backup.top_field_first {
+        fail .InvalidArgument
+    }
+    // Y4M records one aspect ratio in the stream header. Permit equivalent
+    // fractions without multiplying potentially large header values.
+    let a = primary.sample_aspect_ratio
+    let b = backup.sample_aspect_ratio
+    if a != b {
+        if !a.is_positive() || !b.is_positive() ||
+           media.core.Rational.from_pair(a.num, a.den)? != media.core.Rational.from_pair(b.num, b.den)? {
+            fail .InvalidArgument
+        }
+        backup.sample_aspect_ratio = a
+    }
+    let _ = live_validate(backup, limits)?
+    let report = state.observe(primary, limits)?
+    if report.use_backup {
+        backup.timing = primary.timing
+        return backup
+    }
+    primary
+}

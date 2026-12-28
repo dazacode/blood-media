@@ -909,6 +909,12 @@ priv fn afgs_rand(reg: u32, bits: u32) -> (u32, u32) {
     (next, res)
 }
 
+priv fn afgs_stripe_seed(seed: u16, ln: u64) -> u32 {
+    seed.to_u32()
+        ^ ((((ln * 37 + 178) & 255).to_u32()) << 8)
+        ^ (((ln * 173 + 105) & 255).to_u32())
+}
+
 priv fn afgs_round2(x: i64, n: u32) -> i64 {
     if n == 0 {
         return x
@@ -1262,9 +1268,7 @@ pub fn synthesize_av1_grain_frame(
     let dy_stride = out.strides[0]
 
     for ln in 0u64..n_stripes {
-        let sreg = fg.grain_seed.to_u32()
-            ^ ((((ln * 37 + 178) & 255).to_u32()) << 8)
-            ^ (((ln * 173 + 105) & 255).to_u32())
+        let sreg = afgs_stripe_seed(fg.grain_seed, ln)
         for bx in 0u64..nx_blocks {
             let x = bx * 16
             let rr = afgs_rand(sreg, 8)
@@ -1416,4 +1420,39 @@ pub fn synthesize_av1_grain_frame(
         }
     }
     out
+}
+
+
+/// Prepare the 8-bit AV1 §7.18.3 luma pattern for a host compositor.
+/// The first 82 × 73 entries are the signed Gaussian template for zero
+/// autoregression lag and scale shift. The remainder hold the top-left
+/// sample index for each 32 × 32 block in raster order. Overlap requires
+/// two additional samples from the blocks above and to the left.
+pub fn av1_luma_grain_pattern(
+    width: u32, height: u32, seed: u16, limits: media.core.Limits,
+) -> Vec<i16> fails { media.core.Error } {
+    let _ = limits.check_dimensions(width, height)?
+    let cols = (width.to_u64() + 31) / 32
+    let rows = (height.to_u64() + 31) / 32
+    let n = (82 * 73) + cols * rows
+    media.core.check_byte_limit(n * 2, limits.max_frame_bytes)?
+    let table = Vec.with_capacity<i16>(n)
+    let state = seed.to_u32()
+    for _ in 0..(82 * 73) {
+        let rnd = afgs_rand(state, 11)
+        state = rnd.0
+        let g = afgs_round2(AFGS1_GAUSSIAN_SEQUENCE[rnd.1.to_u64()].to_i64(), 4).to_i32()
+        table.push(afgs_clip3(-128, 127, g).to_i16())
+    }
+    for row in 0u64..rows {
+        state = afgs_stripe_seed(seed, row)
+        for _ in 0u64..cols {
+            let rnd = afgs_rand(state, 8)
+            state = rnd.0
+            let left = 9 + ((rnd.1 >> 4) * 2)
+            let top = 9 + ((rnd.1 & 15) * 2)
+            table.push((top * 82 + left).to_i16())
+        }
+    }
+    move table
 }

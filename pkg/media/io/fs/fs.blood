@@ -324,6 +324,35 @@ pub layer Sink.File(path: str, max_bytes: Option<u64>): media.io.Sink needs { st
     }
 }
 
+priv fn open_new_fd(path: str) -> std.os.Fd needs { std.sys.Fs } fails { media.core.Error } {
+    open_fd(path, .CreateNew)?
+}
+
+priv fn discard_unfinished(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return }
+}
+
+/// Atomically reserves a new path. Unlike checking existence and then opening
+/// for truncation, two recorders starting together cannot replace one another.
+/// A failed recording removes the file created by this layer.
+pub layer Sink.Exclusive(path: str, max_bytes: Option<u64>): media.io.Sink needs { std.sys.Fs } fails { media.core.Error } {
+    let fd: std.os.Fd = open_new_fd(path)?
+    errdefer discard_unfinished(path)
+    defer std.sys.close_quiet(move fd)
+    let st: std.sys.Stat = stat_open_fd(fd)?
+    let seekable: bool = check_not_dir(st)?
+    let pos: Shared<Mutex<u64>> = new_pos_state()
+    fn write_all(bytes: [u8]) fails { media.core.Error } {
+        Shared.with_mutex(pos) { p => fd_write_all(fd, seekable, max_bytes, mut p, bytes)? }
+    }
+    fn seek(anchor: media.io.SeekFrom) -> u64 fails { media.core.Error } {
+        Shared.with_mutex(pos) { p => fd_seek_write(fd, seekable, max_bytes, mut p, anchor)? }
+    }
+    fn flush() fails { media.core.Error } {
+        fd_flush(fd, seekable)?
+    }
+}
+
 /// Result of reading a bounded prefix of a file along with its total reported size.
 pub struct FileHead {
     pub bytes: Vec<u8>

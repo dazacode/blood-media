@@ -1,0 +1,408 @@
+/// Resolve the video chain once. Each stage owns its configuration, timing
+/// history and optional native effect handle until the recording closes.
+namespace blood_media
+
+priv fn studio_number(args: [media.filter.Arg], key: str, fallback: u32) -> u32 fails { media.core.Error } {
+    if args.is_empty() { return fallback }
+    if args.len() != 1 || (args[0].key is .Some(k) && k != key) { fail .InvalidArgument }
+    let n = parse_u64_arg(args[0].value)?
+    if n > 400 { fail .InvalidArgument }
+    n.to_u32()
+}
+
+priv fn studio_orient(args: [media.filter.Arg]) -> u32 fails { media.core.Error } {
+    match media.filter.parse_orientation_args(args)? {
+        .Identity => 0
+        .Mirror => 1
+        .Flip => 2
+        .HalfTurn => 3
+        .Clockwise => 4
+        .Counterclockwise => 5
+        .Transpose => 6
+        .Transverse => 7
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum StudioKind {
+    Blood
+    Temporal
+    Upscale
+    Rotate
+    People
+    Subject
+    Histogram
+    Flow
+    Curves
+    HdrToSdr
+    Detail
+    Convolve
+    Grain
+    Edge
+    SdrToHdr
+    DepthBlur
+    PersonBlur
+    MetalTemporal
+    RelativeDepth
+    Depth
+}
+
+// Wire values shared with the effect enumeration in native/studio.m.
+// Blood nodes and the portable external-matte compositor need no session.
+priv fn studio_effect_id(kind: StudioKind) -> u32 fails { media.core.Error } {
+    match kind {
+        .Temporal => 1
+        .Upscale => 2
+        .Rotate => 3
+        .People => 4
+        .Subject => 5
+        .Histogram => 6
+        .Flow => 7
+        .Curves => 8
+        .HdrToSdr => 9
+        .Detail => 10
+        .Convolve => 11
+        .Grain => 12
+        .Edge => 13
+        .SdrToHdr => 14
+        .DepthBlur => 15
+        .PersonBlur => 16
+        .MetalTemporal => 17
+        .RelativeDepth => 18
+        .Blood | .Depth => fail .InvalidArgument
+    }
+}
+
+priv struct StudioNode {
+    priv context: media.filter.NodeContext
+    priv kind: StudioKind = .Blood
+    priv amount: u32 = 0
+    priv id: u64 = 0
+    priv width: u32 = 0
+    priv height: u32 = 0
+    priv camera: Option<media.filter.CameraState> = .None
+    priv denoiser: Option<media.filter.TemporalState> = .None
+    priv taps: Vec<i16> = []
+    priv grain: media.filter.FilmGrainOptions = media.filter.FilmGrainOptions {}
+    priv tick: u32 = 0
+    priv roi: media.filter.ScopeRegion = media.filter.ScopeRegion {}
+    priv cube_path: str = ""
+    priv cube_data: Vec<u8> = []
+    priv reload: bool = false
+    priv model_path: str = ""
+    priv far: u32 = 0
+    priv near: u32 = 100
+    priv map_only: bool = false
+    priv portrait: media.filter.PortraitOptions = media.filter.PortraitOptions {}
+}
+
+priv fn studio_external_mask_args(args: [media.filter.Arg]) fails { media.core.Error } {
+    // Source and key thresholds only select the portable green/alpha matte.
+    for arg in args {
+        if arg.key != .Some("mode") && arg.key != .Some("radius") { fail .InvalidArgument }
+    }
+}
+
+/// A depth stage consumes either the synchronized matte or a local Core ML
+/// prediction. A relative map can be emitted as a mono Y4M stream for reuse.
+priv fn studio_depth_args(mut node: StudioNode, args: [media.filter.Arg], metal: bool) fails { media.core.Error } {
+    let composite: Vec<media.filter.Arg> = []
+    let far = false
+    let near = false
+    let mode = false
+    let radius = false
+    for arg in args {
+        match arg.key {
+            .Some("model") => {
+                let path = arg.value
+                if !node.model_path.is_empty() || path.len() > 4096 || path.contains("://") ||
+                   !(path.ends_with(".mlpackage") || path.ends_with(".mlmodelc")) { fail .InvalidArgument }
+                for i in 0..path.len() { if path.byte(i) == 0 { fail .InvalidArgument } }
+                node.model_path = path.clone()
+            }
+            .Some("far") | .Some("near") => {
+                let n = parse_u64_arg(arg.value)?
+                if n > 100 { fail .InvalidArgument }
+                if arg.key == .Some("far") {
+                    if far { fail .InvalidArgument }
+                    node.far = n.to_u32()
+                    far = true
+                } else {
+                    if near { fail .InvalidArgument }
+                    node.near = n.to_u32()
+                    near = true
+                }
+            }
+            .Some("mode") => {
+                if mode { fail .InvalidArgument }
+                mode = true
+                if arg.value == "map" { node.map_only = true } else { composite.push(arg.clone()) }
+            }
+            .Some("radius") => {
+                if radius { fail .InvalidArgument }
+                radius = true
+                composite.push(arg.clone())
+            }
+            _ => fail .InvalidArgument
+        }
+    }
+    if node.far >= node.near || (node.model_path.is_empty() && (far || near || node.map_only)) ||
+       (node.map_only && (metal || radius)) { fail .InvalidArgument }
+    node.portrait = media.filter.parse_portrait_args(composite)?
+    if metal {
+        if node.portrait.mode != .Blur { fail .InvalidArgument }
+        node.kind = .DepthBlur
+        node.amount = node.portrait.radius
+    } else {
+        node.kind = if node.model_path.is_empty() { StudioKind.Depth } else { StudioKind.RelativeDepth }
+    }
+}
+
+priv fn studio_needs_matte(node: StudioNode) -> bool {
+    (node.kind is .Depth | .DepthBlur) && node.model_path.is_empty()
+}
+
+priv fn studio_nodes(spec: str, limits: media.core.Limits) -> Vec<StudioNode> fails { media.core.Error } {
+    let specs = studio_specs(spec, limits)?
+    let nodes: Vec<StudioNode> = []
+    let estimation = false
+    for i in 0..specs.len() {
+        let name = specs[i].name
+        let args = specs[i].args
+        let node = StudioNode { context: media.filter.NodeContext {
+            node_id: i.to_u32(), filter_name: name.clone(), label: "", args: args.clone()
+            input_count: 1, output_count: 1, input_pad: 0, processed_count: 0, limits: limits.clone()
+        } }
+        match name {
+            "mtltemporaldenoise" => {
+                let opts = media.filter.parse_temporal_args(args)?
+                if opts.search != 0 { fail .InvalidArgument }
+                node.kind = .MetalTemporal
+                let weight = (opts.strength * 256.0 + 0.5).to_u32()
+                node.amount = weight + (opts.threshold.to_u32() << 9)
+            }
+            "vtdenoise" => {
+                node.kind = .Temporal
+                node.amount = studio_number(args, "strength", 75)?
+                if node.amount > 100 { fail .InvalidArgument }
+            }
+            "vtupscale" | "mtledgescale" => {
+                node.kind = if name == "mtledgescale" { StudioKind.Edge } else { StudioKind.Upscale }
+                node.amount = studio_number(args, "percent", 150)?
+                if node.amount <= 100 { fail .InvalidArgument }
+            }
+            "mtlautohdr" => {
+                let opts = media.filter.parse_autohdr_args(args)?
+                if !(opts.format is .Unknown | .Yuv420p10Le) ||
+                    opts.white != std.f64.round(opts.white) || opts.peak != std.f64.round(opts.peak) {
+                    fail .InvalidArgument
+                }
+                node.kind = .SdrToHdr
+                node.amount = opts.peak.to_u32() + (opts.white.to_u32() << 14) + (if opts.hlg { 1u32 << 28 } else { 0u32 })
+            }
+            "citonemap" => {
+                node.kind = .HdrToSdr
+                let peak = 1000u32
+                let specified = false
+                let hlg = false
+                let transfer = false
+                for arg in args {
+                    match arg.key {
+                        .Some("peak") => {
+                            if specified { fail .InvalidArgument }
+                            specified = true
+                            let n = parse_u64_arg(arg.value)?
+                            if n < 100 || n > 10000 { fail .InvalidArgument }
+                            peak = n.to_u32()
+                        }
+                        .Some("transfer") | .None => {
+                            if !(arg.value is "pq" | "hlg") || transfer { fail .InvalidArgument }
+                            hlg = arg.value == "hlg"
+                            transfer = true
+                        }
+                        _ => fail .InvalidArgument
+                    }
+                }
+                if !transfer { fail .InvalidArgument }
+                node.amount = peak + (if hlg { 65536u32 } else { 0u32 })
+            }
+            "mtlclarity" => {
+                node.kind = .Detail
+                let value = media.filter.parse_clarity_args(args)?
+                let gain = (std.f64.round(value.amount * 1024.0) + 1024.0).to_u32()
+                node.amount = gain + (value.peak.to_u32() << 14) + (if value.flip { 4194304u32 } else { 0u32 })
+            }
+            "mtlfir15x9" => {
+                node.kind = .Convolve
+                let fir = media.filter.parse_fir15x9_args(args, limits)?
+                node.taps = fir.coefficients().to_vec()
+            }
+            "mtlfilmgrain" => {
+                node.kind = .Grain
+                node.grain = media.filter.parse_filmgrain_args(args)?
+                if !node.grain.apply || !node.grain.strip || node.grain.strength == 0 { fail .InvalidArgument }
+                node.amount = node.grain.strength.to_u32()
+            }
+            "vtrotate" => {
+                node.kind = .Rotate
+                node.amount = studio_orient(args)?
+            }
+            "depth" | "mtldepth" => {
+                studio_depth_args(mut node, args, name == "mtldepth")?
+                if node.map_only && i + 1 != specs.len() { fail .InvalidArgument }
+                // Keep at most one set of neural weights per pipeline.
+                if !node.model_path.is_empty() {
+                    if estimation { fail .InvalidArgument }
+                    estimation = true
+                }
+            }
+            "mtlperson" => {
+                studio_external_mask_args(args)?
+                node.portrait = media.filter.parse_portrait_args(args)?
+                if node.portrait.mode != .Blur { fail .InvalidArgument }
+                node.kind = .PersonBlur
+                node.amount = node.portrait.radius
+            }
+            "person" => {
+                studio_external_mask_args(args)?
+                node.kind = .People
+                node.portrait = media.filter.parse_portrait_args(args)?
+            }
+            "saliency" => {
+                node.kind = .Subject
+                node.camera = .Some(media.filter.CameraState.new(media.filter.parse_camera_args(args, .Follow)?)?)
+            }
+            "visionstab" => {
+                node.kind = .Flow
+                let opts = media.filter.parse_camera_args(args, .Stabilize)?
+                node.camera = .Some(media.filter.CameraState.new(opts)?)
+            }
+            "visionflow" => {
+                node.kind = .Flow
+                let opts = media.filter.parse_temporal_args(args)?
+                if opts.search != 0 { fail .InvalidArgument }
+                node.denoiser = .Some(media.filter.TemporalState.new(opts)?)
+            }
+            "cigrade" => {
+                node.kind = .Curves
+                for arg in args {
+                    match arg.key {
+                        .Some("file") | .None => {
+                            if !node.cube_path.is_empty() || arg.value.is_empty() { fail .InvalidArgument }
+                            node.cube_path = arg.value.clone()
+                        }
+                        .Some("reload") => node.reload = media.filter.parse_bool(arg.value)?
+                        _ => fail .InvalidArgument
+                    }
+                }
+                if node.cube_path.is_empty() { fail .InvalidArgument }
+            }
+            "cihistogram" => {
+                node.kind = .Histogram
+                node.roi = media.filter.parse_scope_args(args)?
+            }
+            "null" => { if !args.is_empty() { fail .InvalidArgument } }
+            _ if media.filter.is_realtime_video(name) => {}
+            _ => fail .Unsupported
+        }
+        nodes.push(move node)
+    }
+    move nodes
+}
+
+priv fn studio_target(data: [u8]) -> Option<media.filter.Subject> {
+    let edge = Vec.filled(4, 0u32)
+    for i in 0u64..4 {
+        edge[i] = data[2 * i].to_u32() + 256 * data[2 * i + 1].to_u32()
+    }
+    if edge[2] <= edge[0] || edge[3] <= edge[1] { return .None }
+    .Some(media.filter.Subject {
+        x: edge[0].to_f64() / 65535.0
+        y: edge[1].to_f64() / 65535.0
+        width: (edge[2] - edge[0]).to_f64() / 65535.0
+        height: (edge[3] - edge[1]).to_f64() / 65535.0
+    })
+}
+
+priv fn studio_result_dimensions(
+    node: StudioNode, frame: media.core.VideoFrame, limits: media.core.Limits,
+) -> (u32, u32) fails { media.core.Error } {
+    let w = frame.width
+    let h = frame.height
+    if node.kind == .Rotate && node.amount >= 4 { return (h, w) }
+    if !(node.kind is .Upscale | .Edge) { return (w, h) }
+    let x = w.to_u64() * node.amount.to_u64()
+    let y = h.to_u64() * node.amount.to_u64()
+    if x % 200 != 0 || y % 200 != 0 || x / 100 > std.u32.MAX.to_u64() || y / 100 > std.u32.MAX.to_u64() {
+        fail .InvalidArgument
+    }
+    let _ = limits.check_dimensions((x / 100).to_u32(), (y / 100).to_u32())?
+    ((x / 100).to_u32(), (y / 100).to_u32())
+}
+
+/// Resolve a complete edit before changing the active grade. Resampling to
+/// uniform abscissae bakes custom .cube input ranges into the RGB table.
+priv fn studio_grade(mut node: StudioNode, limits: media.core.Limits)
+    needs { std.sys.Fs, Studio } fails { media.core.Error } {
+    if !node.reload && !node.cube_data.is_empty() { return }
+    let cap = std.num.min(8388608u64, limits.max_probe_bytes)
+    let src = media.io.fs.read_file_bounded(node.cube_path, cap)?
+    if src == node.cube_data && !src.is_empty() { return }
+    let text = try { std.text.from_utf8(src)? } catch { std.Malformed => fail .Malformed }
+    let .OneD(lut) = media.color.parse_cube(text, limits)? else { fail .InvalidArgument }
+    let n = lut.size.to_u64()
+    if n < 2 || n > 65536 { fail .LimitExceeded }
+    media.core.check_byte_limit(n * 24, limits.max_frame_bytes)?
+    let table: Vec<f64> = Vec.with_capacity(n * 3)
+    for i in 0..n {
+        let a = i.to_f64() / (n-1).to_f64()
+        let v = lut.eval(media.color.Vec3 { x: a, y: a, z: a })
+        table.push(v.x)
+        table.push(v.y)
+        table.push(v.z)
+    }
+    if Studio.curve(node.id, table) == 0 { fail .Unsupported }
+    node.cube_data = move src
+}
+
+priv fn studio_mask(
+    frame: media.core.VideoFrame, mask: [u8], options: media.filter.PortraitOptions, limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    let composite = media.filter.apply_portrait_mask(frame, mask, options, limits)?
+    if options.mode == .Cutout {
+        // Y4M can carry the person matte in the 444alpha extension.
+        return media.filter.apply_format(composite, .Yuva444p, limits)?
+    }
+    if options.mode == .Heatmap {
+        return media.filter.apply_format(composite, .Yuv444p, limits)?
+    }
+    return move composite
+}
+
+priv fn studio_can_link(kind: StudioKind) -> bool {
+    kind is .Temporal | .MetalTemporal | .Upscale | .Rotate | .Curves | .HdrToSdr | .Detail | .Convolve | .Grain | .Edge | .SdrToHdr
+        | .DepthBlur | .PersonBlur
+}
+
+/// A synchronized mono Y4M stream is a normalized focus confidence map.
+/// 255 is fully in focus, 0 is background. Never infer physical meters.
+priv fn studio_matte(
+    map: media.core.VideoFrame, src: media.core.VideoFrame, limits: media.core.Limits,
+) -> Vec<u8> fails { media.core.Error } {
+    let n = limits.check_dimensions(src.width, src.height)?
+    if src.width != map.width || src.height != map.height || map.format != .Gray8 ||
+       map.interlaced || map.strides.len() != 1 || map.planes.len() != 1 ||
+       map.strides[0] < map.width.to_u64() || map.planes[0].len() / map.height.to_u64() < map.strides[0] {
+        fail .InvalidArgument
+    }
+    if map.timing.pts != src.timing.pts || map.timing.time_base != src.timing.time_base { fail .InvalidArgument }
+    if !map.side_data.is_empty() { fail .Unsupported }
+    media.core.check_byte_limit(n, limits.max_frame_bytes)?
+    if map.strides[0] == map.width.to_u64() && map.planes[0].len() == n { return map.planes[0].clone() }
+    let packed = Vec.zeroed_u8(n)
+    let w = src.width.to_u64()
+    for y in 0u64..src.height.to_u64() {
+        for x in 0u64..w { packed[y * w + x] = map.planes[0][y * map.strides[0] + x] }
+    }
+    move packed
+}

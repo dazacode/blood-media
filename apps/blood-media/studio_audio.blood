@@ -1,0 +1,140 @@
+/// Configure per-channel Audio Units and link their output to the stateful
+/// speech filter. Packet timing and EOF compensation stay in sample units.
+namespace blood_media
+
+priv layer AppleGate: media.filter.VoiceGate needs { Studio } {
+    fn apply(level: [f64], depth: [f64], mut result: [f64]) -> bool {
+        Studio.swiglu(level, depth, mut result) != 0
+    }
+}
+
+priv fn studio_voice_options(spec: str, limits: media.core.Limits) -> (Option<(u32, u32)>, Option<media.filter.VoiceOptions>) fails { media.core.Error } {
+    let list = studio_specs(spec, limits)?
+    if list.len() > 2 { fail .Unsupported }
+    let voice = list[0].name == "voiceisolation"
+    let eq: Option<media.filter.VoiceOptions> = if list.len() > (if voice { 1u64 } else { 0u64 }) {
+        let last = list.len() - 1
+        if list[last].name != "broadcast" || (!voice && last != 0) { fail .Unsupported }
+        .Some(media.filter.parse_voice_args(list[last].args, false)?)
+    } else { .None }
+    if !voice { return (.None, eq) }
+    let mix = 100u32
+    let high = 0u32
+    for arg in list[0].args {
+        match arg.key {
+            .Some("mix") => {
+                let q = parse_u64_arg(arg.value)?
+                if q > 100 { fail .InvalidArgument }
+                mix = q.to_u32()
+            }
+            .Some("hq") => high = if media.filter.parse_bool(arg.value)? { 1 } else { 0 }
+            _ => fail .InvalidArgument
+        }
+    }
+    (.Some((mix, high)), eq)
+}
+
+priv fn studio_close_voices(ids: [u64]) needs { Studio } {
+    for id in ids { Studio.voice_close(id) }
+}
+
+priv fn studio_write_pcm(mut mux: media.container.StreamWavMuxer, move frames: Vec<media.core.AudioFrame>)
+    needs { media.io.Sink } fails { media.core.Error } {
+    for af in move frames {
+        if af.format != .S16 || af.planes.len() != 1 { fail .InvalidArgument }
+        let .Some(pcm) = af.planes.try_remove(0) else { fail .InvalidArgument }
+        mux.write_packet(media.core.Packet {
+            stream_index: 0, timing: af.timing, keyframe: true, data: move pcm, side_data: move af.side_data
+        })?
+    }
+}
+
+/// Keep one delay counter across packet boundaries. Suppress exactly the
+/// unit's declared latency and render the same number of silent samples at
+/// EOF to recover the tail. No live capture permission or device is needed.
+priv fn studio_audio(spec: str, limits: media.core.Limits) -> u64
+    needs { media.io.Source, media.io.Sink, Studio } fails { media.core.Error } {
+    let (isolation, opts) = studio_voice_options(spec, limits)?
+    let demux = media.container.StreamWavDemuxer.open(media.container.DemuxOptions { limits: limits.clone() })?
+    let info = demux.info().to_owned()
+    if info.streams.is_empty() || info.streams[0].codec != .PcmS16Le { fail .Unsupported }
+    let .Audio(p) = info.streams[0].params else { fail .Malformed }
+    let ch = p.layout.channels_checked()
+    if ch < 1 || ch > 2 || p.sample_rate > limits.max_sample_rate { fail .Unsupported }
+    let ids: Vec<u64> = []
+    defer studio_close_voices(ids)
+    let latency: u64 = 0
+    let unit = 2 * ch.to_u64()
+    let eq: Option<media.filter.VoiceState> = match opts {
+        .Some(o) => .Some(media.filter.VoiceState.new(o, limits)?)
+        .None => .None
+    }
+    if isolation is .Some((mix, high)) {
+        for i in 0..ch.to_u64() {
+            let id = Studio.voice_open(p.sample_rate, mix, high)
+            if id == 0 { fail .Unsupported }
+            ids.push(id)
+            let delay = Studio.voice_latency(id, p.sample_rate).to_u64()
+            if i > 0 && delay != latency { fail .Unsupported }
+            latency = delay
+        }
+    }
+    media.core.check_byte_limit(unit * latency, limits.max_frame_bytes)?
+    let mux = media.container.StreamWavMuxer.from_options(media.container.MuxOptions { limits: limits.clone() })
+    mux.write_header(info)?
+    let skip = unit * latency
+    let tail = skip
+    let total: u64 = 0
+    let written: u64 = 0
+    let eof = false
+    loop {
+        let pcm = if !eof && demux.read_packet()? is .Some(pkt) {
+            if pkt.data.len() % unit != 0 { fail .Malformed }
+            total += pkt.data.len()
+            move pkt.data
+        } else {
+            eof = true
+            if tail == 0 { break }
+            let size = if tail > 1024 * unit { 1024 * unit } else { tail }
+            tail -= size
+            Vec.zeroed_u8(size)
+        }
+        if pcm.is_empty() { fail .Malformed }
+        for i in 0..ids.len() {
+            if Studio.voice_render(ids[i], mut pcm.view_of_mut(), ch, i.to_u32()) == 0 { fail .Unsupported }
+        }
+        if skip >= pcm.len() { skip -= pcm.len(); continue }
+        if skip > 0 {
+            pcm = pcm[skip..pcm.len()].to_vec()
+            skip = 0
+        }
+        let samples = pcm.len() / unit
+        let timing = media.core.Timestamp {
+            pts: .Some(written.to_i64()), duration: .Some(samples.to_i64())
+            time_base: media.core.Rational { num: 1, den: p.sample_rate.to_i64() }
+        }
+        if eq is .Some(_) {
+            if samples > std.u32.MAX.to_u64() { fail .LimitExceeded }
+            let .Some(voice) = std.mem.replace(mut eq, .None) else { fail .InvalidArgument }
+            let input = media.core.AudioFrame {
+                sample_rate: p.sample_rate, sample_count: samples.to_u32(), format: .S16, layout: p.layout
+                timing, planes: [move pcm], side_data: []
+            }
+            let packets = provide { AppleGate } { voice.process_with_gate(move input, limits)? }
+            studio_write_pcm(mut mux, move packets)?
+            eq = .Some(move voice)
+        } else {
+            mux.write_packet(media.core.Packet {
+                stream_index: 0, timing, keyframe: true, data: move pcm, side_data: []
+            })?
+        }
+        written += samples
+    }
+    if eq is .Some(voice) {
+        let packets = provide { AppleGate } { voice.flush_with_gate(limits)? }
+        studio_write_pcm(mut mux, move packets)?
+    }
+    if written * unit != total || written == 0 { fail .Truncated }
+    mux.write_trailer()?
+    written
+}

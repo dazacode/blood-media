@@ -1,0 +1,269 @@
+/// Causal tracking for auto-framing and camera stabilization. Uses only a
+/// bounded previous thumbnail. No future-frame queue or timestamp adjustment.
+namespace media.filter
+
+@derive(Copy, Eq, Show)
+pub enum CameraMode {
+    Follow
+    Stabilize
+}
+
+@derive(Copy, Show)
+pub struct CameraOptions {
+    pub mode: CameraMode = .Follow
+    pub width: u32 = 0
+    pub height: u32 = 0
+    /// Magnification beyond the crop necessary to fill the chosen aspect ratio.
+    pub zoom: f64 = 1.25
+    /// Fraction of the previous correction to retain per frame.
+    pub smoothing: f64 = 0.85
+    pub search: u32 = 8
+}
+
+pub fn parse_camera_args(args: [Arg], mode: CameraMode) -> CameraOptions fails { media.core.Error } {
+    let opts = CameraOptions { mode }
+    for arg in args {
+        match arg.key {
+            .Some("w") => opts.width = fv_parse_u32(arg.value)?
+            .Some("h") => opts.height = fv_parse_u32(arg.value)?
+            .Some("size") => {
+                let (w, h) = parse_size(arg.value)?
+                opts.width = w
+                opts.height = h
+            }
+            .Some("zoom") => opts.zoom = fv_parse_f64(arg.value)?
+            .Some("smoothing") => opts.smoothing = live_unit(arg.value)?
+            .Some("search") if mode == .Stabilize => opts.search = live_int(arg.value, 1, 24)?
+            _ => fail .InvalidArgument
+        }
+    }
+    live_check_camera(opts)?
+    opts
+}
+
+priv fn live_check_camera(opts: CameraOptions) fails { media.core.Error } {
+    if (opts.width == 0) != (opts.height == 0) || !(opts.zoom >= 1.0 && opts.zoom <= 8.0) ||
+        !(opts.smoothing >= 0.0 && opts.smoothing < 1.0) || opts.search < 1 || opts.search > 24 {
+        fail .InvalidArgument
+    }
+}
+
+/// Normalized image coordinates, origin top left. Used for externally tracked subjects.
+@derive(Copy, Show)
+pub struct Subject {
+    pub x: f64
+    pub y: f64
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+}
+
+priv fn live_check_subject(box: Subject) fails { media.core.Error } {
+    if !(box.x >= 0.0 && box.y >= 0.0 && box.width >= 0.0 && box.height >= 0.0 &&
+        box.x + box.width <= 1.0 && box.y + box.height <= 1.0) { fail .InvalidArgument }
+}
+
+pub struct CameraState {
+    priv options: CameraOptions
+    priv previous: Option<Preview> = .None
+    priv x: f64 = 0.0
+    priv y: f64 = 0.0
+}
+
+pub fn CameraState.new(options: CameraOptions) -> CameraState fails { media.core.Error } {
+    live_check_camera(options)?
+    CameraState { options }
+}
+
+pub fn CameraState.reset(mut state: CameraState) {
+    state.previous = .None
+    state.x = 0.0
+    state.y = 0.0
+}
+
+// Central differences emphasize edges. Temporal novelty favors a moving
+// presenter over stationary texture. An explicitly supplied box takes priority.
+priv fn live_focus(cur: Preview, prev: Option<Preview>) -> Subject {
+    let sx = 0.0
+    let sy = 0.0
+    let total = 0.0
+    if cur.w > 2 && cur.h > 2 {
+        for y in 1u64..(cur.h - 1) {
+            for x in 1u64..(cur.w - 1) {
+                let i = y * cur.w + x
+                let contrast = live_abs(cur.data[i - 1], cur.data[i + 1])
+                    + live_abs(cur.data[i - cur.w], cur.data[i + cur.w])
+                let motion = if prev is .Some(p) { live_abs(cur.data[i], p.data[i]) } else { 0u64 }
+                let weight = std.num.max(contrast.to_i64() + 3 * motion.to_i64() - 24, 0i64).to_f64()
+                sx += (x.to_f64() + 0.5) * weight
+                sy += (y.to_f64() + 0.5) * weight
+                total += weight
+            }
+        }
+    }
+    if total == 0.0 { return Subject { x: 0.5, y: 0.5 } }
+    Subject { x: sx / (total * cur.w.to_f64()), y: sy / (total * cur.h.to_f64()) }
+}
+
+// All translations use the same interior ROI. A small displacement penalty
+// breaks ties on flat or periodic material and avoids a drifting black frame.
+priv fn live_global_error(cur: Preview, prev: Preview, dx: i64, dy: i64, border: u64) -> u64 {
+    let sum = 0u64
+    let n = 0u64
+    let y = border
+    while y < cur.h - border {
+        let x = border
+        let row = (y.to_i64() + dy).to_u64() * cur.w
+        while x < cur.w - border {
+            let a = cur.data[row + (x.to_i64() + dx).to_u64()]
+            let b = prev.data[y * prev.w + x]
+            sum += live_abs(a, b)
+            n += 1
+            x += 3
+        }
+        y += 3
+    }
+    if n == 0 { return std.u64.MAX }
+    (sum * 16 + n / 2) / n + (dx * dx + dy * dy).to_u64()
+}
+
+priv fn live_translation(cur: Preview, prev: Preview, search: u32) -> BlockMotion {
+    let radius = std.num.min(search.to_u64(), (std.num.min(cur.w, cur.h) - 1) / 4)
+    let best = BlockMotion { error: live_global_error(cur, prev, 0, 0, radius) }
+    if radius == 0 || best.error == 0 { return best }
+    for y in (-radius.to_i64())..(radius.to_i64() + 1) {
+        for x in (-radius.to_i64())..(radius.to_i64() + 1) {
+            let cost = live_global_error(cur, prev, x, y, radius)
+            if cost < best.error { best = BlockMotion { dx: x, dy: y, error: cost } }
+        }
+    }
+    best
+}
+
+priv fn live_motion_median(histogram: [u64], count: u64, bound: i64) -> i64 {
+    let n = 0u64
+    for i in 0..histogram.len() {
+        n += histogram[i]
+        if n > count / 2 { return i.to_i64() - bound }
+    }
+    0
+}
+
+priv fn live_flow_translation(
+    cur: Preview, prev: Preview, search: u32, flow: [MotionVector], limits: media.core.Limits,
+) -> (BlockMotion, i64, i64) fails { media.core.Error } {
+    let radius = std.num.min(search.to_u64(), (std.num.min(cur.w, cur.h) - 1) / 4)
+    if radius == 0 { return (BlockMotion {}, 0, 0) }
+    let cap = std.num.min(radius * cur.step, 8192u64)
+    let bins = 2 * cap + 1
+    media.core.check_byte_limit(bins * 16, limits.max_frame_bytes)?
+    let hx = Vec.filled(bins, 0u64)
+    let hy = Vec.filled(bins, 0u64)
+    let b = cap.to_i64()
+    for v in flow {
+        let dx = std.num.clamp(-v.dx.to_i64(), -b, b)
+        let dy = std.num.clamp(-v.dy.to_i64(), -b, b)
+        hx[(b + dx).to_u64()] += 1
+        hy[(b + dy).to_u64()] += 1
+    }
+    let x = live_motion_median(hx, flow.len(), b)
+    let y = live_motion_median(hy, flow.len(), b)
+    let rx = std.f64.round(x.to_f64() / cur.step.to_f64()).to_i64()
+    let ry = std.f64.round(y.to_f64() / cur.step.to_f64()).to_i64()
+    let cost = live_global_error(cur, prev, rx, ry, radius)
+    (BlockMotion { dx: rx, dy: ry, error: cost }, x, y)
+}
+
+priv fn live_crop_axis(
+    full: u32, extent: f64, shift: f64, align: u8,
+) -> (u32, u32) fails { media.core.Error } {
+    let unit = align.to_u32()
+    let length = std.num.min(full, std.f64.round(extent).to_u32()) / unit * unit
+    if length == 0 { fail .InvalidArgument }
+    let slack = full - length
+    let target = fv_clamp_range_safe(shift + slack.to_f64() / 2.0, 0.0, slack.to_f64())
+    let origin = std.num.min(std.f64.round(target / unit.to_f64()).to_u32(), slack / unit) * unit
+    (origin, length)
+}
+
+/// Causal translation compensation or subject-following crop. A host may
+/// supply a face/subject box, or leave it absent for motion/contrast tracking.
+pub fn CameraState.process(
+    mut state: CameraState, frame: media.core.VideoFrame, target: Option<Subject>,
+    limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    state.process_tracked(frame, target, [], limits)?
+}
+
+/// Stabilize a dense external flow sampled at one vector per 16×16 tile.
+/// Vectors point from current to previous pixels. Independent medians
+/// suppress a moving foreground. A high residual resets the crop on cuts.
+/// Empty vectors select the bounded thumbnail search.
+pub fn CameraState.process_tracked(
+    mut state: CameraState, frame: media.core.VideoFrame, target: Option<Subject>,
+    flow: [MotionVector], limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    if !flow.is_empty() {
+        let blocks = ((frame.width.to_u64() + 15) / 16) * ((frame.height.to_u64() + 15) / 16)
+        if state.options.mode != .Stabilize || flow.len() != blocks { fail .InvalidArgument }
+    }
+    let lay = live_validate(frame, limits)?
+    if frame.interlaced { fail .Unsupported }
+    if target is .Some(t) {
+        if state.options.mode != .Follow { fail .InvalidArgument }
+        live_check_subject(t)?
+    }
+    let opts = state.options
+    let dw = if opts.width == 0 { frame.width } else { opts.width }
+    let dh = if opts.height == 0 { frame.height } else { opts.height }
+    let _ = limits.check_dimensions(dw, dh)?
+    let cur = live_preview(frame, lay, limits)?
+    let valid = state.previous is .Some(p) && live_preview_matches(cur, p)
+    let sw = frame.width.to_f64()
+    let sh = frame.height.to_f64()
+    let correction_x = 0.0
+    let correction_y = 0.0
+    let scale = std.f64.min(sw / dw.to_f64(), sh / dh.to_f64())
+    let zoom = opts.zoom
+    if opts.mode == .Follow {
+        let box = match target {
+            .Some(subject) => subject
+            .None => live_focus(cur, if valid { state.previous } else { .None })
+        }
+        let cx = (box.x + 0.5 * box.width - 0.5) * sw
+        let cy = (box.y + 0.5 * box.height - 0.5) * sh
+        let keep = if valid { opts.smoothing } else { 0.0 }
+        correction_x = state.x * keep + cx * (1.0 - keep)
+        correction_y = state.y * keep + cy * (1.0 - keep)
+        let span = std.f64.max(box.width * sw / (dw.to_f64() * scale), box.height * sh / (dh.to_f64() * scale))
+        if span > 0.0 { zoom = std.f64.max(1.0, std.f64.min(zoom, 0.8 / span)) }
+    } else if valid && state.previous is .Some(prev) {
+        let (v, dx, dy) = if flow.is_empty() {
+            let motion = live_translation(cur, prev, opts.search)
+            (motion, motion.dx * cur.step.to_i64(), motion.dy * cur.step.to_i64())
+        } else {
+            live_flow_translation(cur, prev, opts.search, flow, limits)?
+        }
+        if v.error < 640 {
+            // Low-pass the camera path, not the pixels. Large pans are
+            // allowed through once the crop margin is exhausted.
+            correction_x = (state.x + dx.to_f64()) * opts.smoothing
+            correction_y = (state.y + dy.to_f64()) * opts.smoothing
+        }
+    }
+    let cw = scale * dw.to_f64() / zoom
+    let ch = scale * dh.to_f64() / zoom
+    let max_x = (sw - cw) * 0.5
+    let max_y = (sh - ch) * 0.5
+    correction_x = fv_clamp_range_safe(correction_x, -max_x, max_x)
+    correction_y = fv_clamp_range_safe(correction_y, -max_y, max_y)
+    let (x, w) = live_crop_axis(frame.width, cw, correction_x, lay.sub_x)?
+    let (y, h) = live_crop_axis(frame.height, ch, correction_y, lay.sub_y)?
+    let cropped = apply_crop(frame, CropOptions { width: .Some(w), height: .Some(h), x: .Some(x), y: .Some(y) }, limits)?
+    let out = if w == dw && h == dh { move cropped } else {
+        apply_scale(cropped, ScaleOptions { width_expr: "$dw", height_expr: "$dh", kernel: .Bilinear }, limits)?
+    }
+    state.x = correction_x
+    state.y = correction_y
+    state.previous = .Some(move cur)
+    out
+}

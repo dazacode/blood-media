@@ -254,3 +254,25 @@ test "real filesystem multi-chunk round-trip using TempDir" {
         assert tail.view_of().eq(b"disk")
     }
 }
+
+test "exclusive streaming creates once, bounds writes and protects a previous take" {
+    provide { std.sys.MemFs } {
+        provide { Sink.Exclusive("/take", .Some(4)) } {
+            media.io.Sink.write_all(b"good")?
+            media.io.Sink.flush()?
+        }
+        let denied = try {
+            provide { Sink.Exclusive("/take", .None) } { media.io.Sink.write_all(b"overwrite")? }
+            false
+        } catch { media.core.Error.Io => true, _ => ? }
+        assert denied && read_file_bounded("/take", 4)?.view_of().eq(b"good")
+        let failed = try {
+            provide { Sink.Exclusive("/other", .Some(2)) } {
+                media.io.Sink.write_all(b"ok")?
+                media.io.Sink.write_all(b"x")?
+            }
+            false
+        } catch { media.core.Error.LimitExceeded => true, _ => ? }
+        assert failed && !std.sys.Fs.exists("/other")?
+    }
+}

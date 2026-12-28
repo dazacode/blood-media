@@ -8,7 +8,7 @@ pub fn main() -> u8 {
         if std.os.target() is .MacOs {
             let state = media.hwaccel.videotoolbox.State.new_shared()
             defer media.hwaccel.videotoolbox.State.release(move state)
-            provide { std.tasks.PoolTasks, Native, Bridge, media.hwaccel.Accelerator.None, media.hwaccel.videotoolbox.Apple(state) } {
+            provide { std.tasks.PoolTasks, Native, Studio, Bridge, media.hwaccel.Accelerator.None, media.hwaccel.videotoolbox.Apple(state) } {
                 defer media.hwaccel.videotoolbox.State.close_sessions(state)
                 provide { media.hwaccel.Accelerator.Guarded(media.hwaccel.ResourceLimits.default(), media.core.Limits.default()) } {
                     return macos_cli()
@@ -91,6 +91,15 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.task
     }
     let cmd = args[head_idx]
     let rest: [str] = args[head_idx + 1..args.len()]
+    if cmd == "studio" {
+        if rest.is_empty() || (rest.len() == 1 && rest[0] == "--help") {
+            studio_program_help()
+            return 0
+        }
+        let n = studio_run_program(args[head_idx..args.len()], media.core.Limits.default())?
+        std.sys.Stdio.eprintln("studio processed $n frames")
+        return 0
+    }
     if cmd == "docs" { return cmd_docs(rest, false)? }
     if cmd == "agent" {
         return cmd_agent(rest)?
@@ -305,6 +314,8 @@ priv fn print_help() needs { std.sys.Stdio } fails { media.core.Error } {
           summary                                Show live registered vs implemented counts
           formats [--implemented]                List container formats
           codecs [kind] [--implemented]          List codecs (kind: video|audio|image|subtitle)
+          studio -i FILE -live GRAPH [-delay N] OUT
+                                                 Process one or two Y4M inputs and drain delayed frames
           filters [--implemented]                List audio/video/HDR/spatial filters
           bsfs [--implemented]                   List bitstream filters
           hwaccels [--target <os>] [--all] [--implemented] [--json]
@@ -315,7 +326,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { media.core.Error } {
         """
     )?
     if std.os.target() is .MacOs {
-        write_stdout("\n\n  macOS uses VideoToolbox automatically when available. Use -hwaccel none before -i for software.\n  hwaccels --codecs | --codec NAME [--json]  Check support by codec and direction\n  bench-videotoolbox [--codec NAME|all]      Compare software with Apple hardware\n")?
+        write_stdout("\n\n  macOS uses VideoToolbox automatically when available. Use -hwaccel none before -i for software.\n  hwaccels --codecs | --codec NAME [--json]  Check support by codec and direction\n  bench-videotoolbox [--codec NAME|all]      Compare software with Apple hardware\n  studio --help                              Live Apple frame processors and voice isolation\n")?
     } else { write_stdout("\n")? }
 }
 
@@ -490,22 +501,18 @@ priv fn print_layouts() needs { std.sys.Stdio } fails { media.core.Error } {
     write_stdout(out)?
 }
 
-priv fn cli_is_stdin_path(path: str) -> bool {
-    path == "-" || path == "pipe:0"
-}
-
 priv fn cli_read_stdin_bounded(max_bytes: u64) -> Vec<u8> needs { std.sys.Stdio } fails { media.core.Error } {
     let out = std.bytes.Bytes.new()
     let pos: u64 = 0
     loop {
         if out.len() >= max_bytes {
             let probe = std.bytes.Bytes.with_capacity(1)
-            let extra = hls_cli_stdin_read(mut pos, 1, mut probe)?
+            let extra = cli_stream_read(mut pos, 1, mut probe)?
             if extra > 0 { fail .LimitExceeded }
             break
         }
         let rem = max_bytes - out.len()
-        let got = hls_cli_stdin_read(mut pos, rem, mut out)?
+        let got = cli_stream_read(mut pos, rem, mut out)?
         if got == 0 { break }
     }
     std.bytes.Bytes.into_vec(move out)
@@ -557,7 +564,7 @@ priv fn run_stream_remux_files(
         interleave
     }
     if is_stdin {
-        provide { HlsStdinSource() } {
+        provide { CliStdin() } {
             provide { media.io.fs.Sink.File(output_path, .None) } {
                 media.pipeline.stream_remux(.Some(in_fmt), out_fmt, opts)?
             }

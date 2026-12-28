@@ -1,0 +1,188 @@
+/// Bounded program routing. Each input owns its demuxer and position. The
+/// secondary source supplies exactly one frame on the primary's tick.
+namespace blood_media
+
+priv struct ProgramReader {
+    priv demux: media.container.AnyStreamDemuxer
+    priv sizes: Vec<u64>
+    priv strides: Vec<u64>
+}
+
+priv fn studio_reader(limits: media.core.Limits) -> ProgramReader
+    needs { media.io.Source } fails { media.core.Error } {
+    let demux = media.container.AnyStreamDemuxer.open_as(.Y4m, media.container.DemuxOptions { limits: limits.clone() })?
+    let info = demux.info()
+    if info.streams.len() != 1 { fail .InvalidArgument }
+    let .Video(params) = info.streams[0].params else { fail .InvalidArgument }
+    let layout = media.video.raw_video_plane_layout(params.width, params.height, params.format, limits)?
+    let sizes: Vec<u64> = []
+    let strides: Vec<u64> = []
+    for plane in layout {
+        sizes.push(plane.size_bytes)
+        strides.push(plane.row_bytes)
+    }
+    ProgramReader { demux: move demux, sizes: move sizes, strides: move strides }
+}
+
+// The raw Y4M reader maps mixed and unknown field order to the same
+// per-frame flags as progressive. Compare the stream declarations as well.
+priv fn studio_scan(stream: media.core.StreamInfo) -> str {
+    if media.container.find_tag(stream.tags, "y4m.interlace") is .Some(code) { return code.to_owned() }
+    "?"
+}
+
+pub service Standby {
+    fn format() -> Option<(media.core.VideoParams, str)>
+    fn read() -> Option<media.core.VideoFrame> fails { media.core.Error }
+}
+
+pub layer Standby.Off: Standby {
+    fn format() -> Option<(media.core.VideoParams, str)> { .None }
+    fn read() -> Option<media.core.VideoFrame> fails { media.core.Error } { .None }
+}
+
+priv fn studio_second(limits: media.core.Limits) -> Shared<Mutex<ProgramReader>>
+    needs { media.io.Source } fails { media.core.Error } {
+    let src = studio_reader(limits)?
+    Shared.new_mutex<ProgramReader>(move src)
+}
+
+pub layer Standby.Camera(limits: media.core.Limits): Standby
+    needs { media.io.Source } fails { media.core.Error } {
+    let state: Shared<Mutex<ProgramReader>> = studio_second(limits)?
+    fn format() -> Option<(media.core.VideoParams, str)> {
+        Shared.with_mutex(state) { r =>
+            let video = r.demux.info().streams[0]
+            match video.params {
+                .Video(params) => .Some((params, studio_scan(video)))
+                _ => .None
+            }
+        }
+    }
+    fn read() -> Option<media.core.VideoFrame> fails { media.core.Error } {
+        Shared.with_mutex(state) { r => r.demux.read_y4m_frame(r.sizes, r.strides)? }
+    }
+}
+
+priv fn studio_program(
+    spec: str, delay: u32, limits: media.core.Limits,
+) -> u64 needs { Standby, media.io.Source, media.io.Sink, std.sys.Stdio } fails { media.core.Error } {
+    let live = media.filter.LiveGraph.new(spec, delay, limits)?
+    let source = studio_reader(limits)?
+    let info = source.demux.info().to_owned()
+    let .Video(params) = info.streams[0].params else { fail .InvalidArgument }
+    let other = Standby.format()
+    let scan = studio_scan(info.streams[0])
+    if other is .Some((b, order)) {
+        if b.frame_rate != params.frame_rate || order != scan { fail .InvalidArgument }
+        // Mixed ordering would require matching the field tags at each tick.
+        if scan == "m" { fail .Unsupported }
+    }
+    let needed = if other.is_some() { 2u64 } else { 1u64 }
+    if live.inputs().len() != needed || live.outputs().len() != 1 { fail .InvalidArgument }
+    let mux = media.container.AnyStreamMuxer.from_format(.Y4m, media.container.MuxOptions { limits: limits.clone() })?
+    let rows: Vec<u64> = []
+    let bytes: Vec<u64> = []
+    let result = media.core.VideoParams {}
+    let received = 0u64
+    let emitted = 0u64
+    let eof = false
+    loop {
+        if !eof && source.demux.read_y4m_frame(source.sizes, source.strides)? is .Some(src) {
+            let batch: Vec<media.core.Frame> = [.Video(move src)]
+            if other.is_some() {
+                let .Some(b) = Standby.read()? else { fail .Truncated }
+                batch.push(.Video(move b))
+            }
+            let ready = live.process(received, move batch)?
+            received += 1
+            if !ready { continue }
+        } else {
+            if !eof && other.is_some() && Standby.read()?.is_some() { fail .InvalidArgument }
+            eof = true
+            if !live.drain()? { break }
+        }
+        if live.output_tick() != .Some(emitted) { fail .Malformed }
+        let frames = live.take()
+        let .Some(.Video(frame)) = frames.try_remove(0) else { fail .Unsupported }
+        // One stream header describes every frame, including the first
+        // selected backup and any frames still queued when the inputs end.
+        if frame.interlaced != (scan == "t" || scan == "b") ||
+           frame.top_field_first != (scan == "t") { fail .Unsupported }
+        studio_report(mut frame, emitted)?
+        if emitted == 0 {
+            result = media.core.VideoParams {
+                width: frame.width, height: frame.height, format: frame.format, color: frame.color
+                sample_aspect_ratio: frame.sample_aspect_ratio, frame_rate: params.frame_rate
+            }
+            let layout = media.video.raw_video_plane_layout(frame.width, frame.height, frame.format, limits)?
+            for p in layout { rows.push(p.rows); bytes.push(p.row_bytes) }
+            info.streams[0].params = .Video(result)
+            if scan == "?" { media.container.upsert_tag(mut info.streams[0].tags, "y4m.interlace", scan) }
+            mux.write_header(info)?
+        } else if frame.width != result.width || frame.height != result.height ||
+                  frame.format != result.format || frame.color != result.color ||
+                  frame.sample_aspect_ratio != result.sample_aspect_ratio { fail .Unsupported }
+        mux.write_y4m_frame(frame, bytes, rows, frame.side_data)?
+        emitted += 1
+    }
+    if emitted == 0 || emitted != received { fail .Truncated }
+    mux.write_trailer()?
+    emitted
+}
+
+priv fn studio_run_program(args: [str], limits: media.core.Limits) -> u64
+    needs { std.sys.Fs, std.sys.Stdio } fails { media.core.Error } {
+    let n = args.len()
+    if n != 6 && n != 8 && n != 10 { fail .InvalidArgument }
+    let second = args[3] == "-i"
+    let pad = if second { 5u64 } else { 3u64 }
+    if n < pad + 3 || args[1] != "-i" || args[2].is_empty() || args[pad] != "-live" ||
+        args[pad+1].is_empty() || args[n-1].is_empty() { fail .InvalidArgument }
+    let delay = if n == pad + 5 && args[pad+2] == "-delay" {
+        let d = parse_u64_arg(args[pad+3])?
+        if d > std.u32.MAX.to_u64() { fail .LimitExceeded }
+        d.to_u32()
+    } else if n == pad + 3 { 0u32 } else { fail .InvalidArgument }
+    let _ = media.filter.LiveGraph.new(args[pad+1], delay, limits)?
+    if !cli_is_stdout_path(args[n-1]) && (try { std.sys.Fs.exists(args[n-1])? } catch { e => fail media.io.fs.map_io_error(e) }) {
+        fail .InvalidArgument
+    }
+    if second {
+        if args[4].is_empty() || cli_is_stdin_path(args[4]) { fail .InvalidArgument }
+        provide { media.io.fs.Source.File(args[4]) } {
+            provide { Standby.Camera(limits) } {
+                return studio_primary_program(args[2], args[n-1], args[pad+1], delay, limits)?
+            }
+        }
+    }
+    provide { Standby.Off } {
+        studio_primary_program(args[2], args[n-1], args[pad+1], delay, limits)?
+    }
+}
+
+priv fn studio_primary_program(src: str, dst: str, spec: str, delay: u32, limits: media.core.Limits) -> u64
+    needs { Standby, std.sys.Fs, std.sys.Stdio } fails { media.core.Error } {
+    if cli_is_stdin_path(src) {
+        provide { CliStdin() } { return studio_record_program(dst, spec, delay, limits)? }
+    }
+    provide { media.io.fs.Source.File(src) } { studio_record_program(dst, spec, delay, limits)? }
+}
+
+priv fn studio_record_program(dst: str, spec: str, delay: u32, limits: media.core.Limits) -> u64
+    needs { Standby, media.io.Source, std.sys.Fs, std.sys.Stdio } fails { media.core.Error } {
+    if cli_is_stdout_path(dst) {
+        provide { StudioOutput() } { return studio_program(spec, delay, limits)? }
+    }
+    provide { media.io.fs.Sink.Exclusive(dst, .None) } { studio_program(spec, delay, limits)? }
+}
+
+priv fn studio_program_help() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood-media studio -i input.y4m -live '[in]temporaldenoise,clarity[out]' -delay 2 out.y4m")
+    std.sys.Stdio.eprintln("blood-media studio -i camera.y4m -i backup.y4m -live '[cam][aux]autoswitch=on=dark:hold=2[out]' -delay 2 program.y4m")
+    std.sys.Stdio.eprintln("  -live runs a portable clocked graph with one Y4M output. Select filters with blood-media filters.")
+    std.sys.Stdio.eprintln("  Try temporaldenoise, clarity, portrait, autoframe, stabilize, orient, edgescale or colorscope.")
+    std.sys.Stdio.eprintln("  autoswitch accepts on=dark|frozen|flash|cut|hud|any with an optional x:y:w:h region.")
+    std.sys.Stdio.eprintln("  Use - for stdin (primary) or stdout (Y4M). Scope JSON and diagnostics go to stderr.")
+    std.sys.Stdio.eprintln("  Match video rates. Inputs follow graph label order. Delay is in frames and defaults to zero.")
+}

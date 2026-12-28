@@ -1,0 +1,112 @@
+/// ITU-R BT.2100 signal encoding for expanding SDR sources. Uses the same
+/// matrix and transfer implementation as colorspace and tonemap.
+namespace media.filter
+
+@derive(Copy, Show)
+pub struct AutoHdrOptions {
+    pub peak: f64 = 1000.0
+    pub white: f64 = media.color.HDR_REFERENCE_WHITE_NITS
+    pub hlg: bool = false
+    pub format: media.core.PixelFormat = .Unknown
+}
+
+pub fn parse_autohdr_args(args: [Arg]) -> AutoHdrOptions fails { media.core.Error } {
+    let opts = AutoHdrOptions {}
+    for arg in args {
+        match arg.key {
+            .Some("peak") => opts.peak = fv_parse_f64(arg.value)?
+            .Some("white") => opts.white = fv_parse_f64(arg.value)?
+            .Some("format") => opts.format = parse_pixel_format(arg.value)?
+            .Some("transfer") => {
+                opts.hlg = match arg.value {
+                    "pq" => false
+                    "hlg" => true
+                    _ => fail .InvalidArgument
+                }
+            }
+            _ => fail .InvalidArgument
+        }
+    }
+    live_check_hdr(opts)?
+    opts
+}
+
+priv fn live_check_hdr(options: AutoHdrOptions) fails { media.core.Error } {
+    if !(options.white >= 1.0 && options.white <= options.peak && options.peak <= 10_000.0) {
+        fail .InvalidArgument
+    }
+}
+
+/// SDR linear RGB -> BT.2020 -> luminance-dependent highlight expansion -> PQ or HLG.
+/// Display-linear 0.75 maps to diffuse white, 1 to peak. The common gain
+/// preserves RGB ratios. This is a creative expansion, not highlight recovery.
+pub fn apply_autohdr(
+    frame: media.core.VideoFrame, options: AutoHdrOptions, limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    live_check_hdr(options)?
+    let lay = fv2_validate_any_frame(frame, limits)?
+    if frame.color.is_hdr() { fail .InvalidArgument }
+    let sd_bytes = fv2_side_data_bytes_checked(frame.side_data, limits)?
+    let fmt = if options.format != .Unknown {
+        options.format
+    } else if lay.has_alpha {
+        media.core.PixelFormat.Yuva444p16Le
+    } else {
+        media.core.PixelFormat.Yuv420p10Le
+    }
+    let dest = fv_pixel_layout(fmt)?
+    if dest.bit_depth < 10 || (lay.has_alpha && !dest.has_alpha) { fail .Unsupported }
+    let bytes = fv2_packed_frame_bytes(frame.width, frame.height, dest, limits)?
+    let _ = fv2_check_output_budget(bytes, sd_bytes, limits)?
+    let src = frame.color
+    if src.primaries == .Unspecified { src.primaries = .Bt709 }
+    if src.transfer == .Unspecified { src.transfer = if lay.family == .Rgb { .Srgb } else { .Bt709 } }
+    if src.space == .Unspecified { src.space = if lay.family == .Rgb { .Rgb } else { .Bt709 } }
+    src.range = fv_effective_range(src, lay)
+    let rgb = media.core.ColorDescriptor {
+        primaries: .Bt2020, transfer: .Linear, space: .Rgb, range: .Full
+    }
+    let work = media.color.convert_frame(frame, media.color.ConvertConfig {
+        width: frame.width, height: frame.height, format: .RgbaF32Le
+        src_color: src, dst_color: rgb, linear_light_scale: false
+    }, limits)?
+    for y in 0u64..frame.height.to_u64() {
+        for x in 0u64..frame.width.to_u64() {
+            let at = y * work.strides[0] + x * 16
+            let v = media.color.Vec3.new(
+                fv_clamp01(fv_read_f32(work.planes[0], at)),
+                fv_clamp01(fv_read_f32(work.planes[0], at + 4)),
+                fv_clamp01(fv_read_f32(work.planes[0], at + 8)),
+            )
+            let light = 0.2627 * v.x + 0.6780 * v.y + 0.0593 * v.z
+            let gain = options.white / 0.75
+            if light > 0.75 {
+                let t = (light - 0.75) * 4.0
+                gain = (options.white + (options.peak - options.white) * t * t) / light
+            }
+            let nits = v.scale(gain).clamp(0.0, options.peak)
+            let encoded = if options.hlg {
+                let scene = media.color.hlg_inverse_ootf(nits, options.peak)
+                media.color.Vec3.new(media.color.hlg_from_linear(scene.x),
+                    media.color.hlg_from_linear(scene.y), media.color.hlg_from_linear(scene.z))
+            } else {
+                media.color.Vec3.new(media.color.pq_from_nits(nits.x),
+                    media.color.pq_from_nits(nits.y), media.color.pq_from_nits(nits.z))
+            }
+            fv_write_f32(mut work.planes[0], at, encoded.x)
+            fv_write_f32(mut work.planes[0], at + 4, encoded.y)
+            fv_write_f32(mut work.planes[0], at + 8, encoded.z)
+        }
+    }
+    let dst = if options.hlg { media.core.ColorDescriptor.bt2100_hlg() } else { media.core.ColorDescriptor.bt2100_pq() }
+    if dest.family == .Rgb { dst.space = .Rgb; dst.range = .Full; dst.chroma_location = .Unspecified }
+    work.color = media.core.ColorDescriptor { transfer: dst.transfer, ..rgb }
+    let out = media.color.convert_frame(work, media.color.ConvertConfig {
+        width: frame.width, height: frame.height, format: fmt
+        src_color: work.color, dst_color: dst, linear_light_scale: false
+    }, limits)?
+    let sd = apply_side_data_rule(frame.side_data, .TransformColorSpace, limits)?
+    fv_clone_meta(frame, mut out, move sd)
+    out.color = dst
+    out
+}

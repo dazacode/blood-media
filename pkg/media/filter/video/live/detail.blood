@@ -81,6 +81,9 @@ pub struct Fir15x9 {
     priv taps: Vec<i16>
 }
 
+/// Borrow the validated raster-order coefficients to configure a host device.
+pub fn Fir15x9.coefficients(fir: Fir15x9) -> [i16] { fir.taps.view_of() }
+
 pub fn Fir15x9.new(taps: [i16], limits: media.core.Limits) -> Fir15x9 fails { media.core.Error } {
     if taps.len() != 135 { fail .InvalidArgument }
     media.core.check_byte_limit(270, limits.max_frame_bytes)?

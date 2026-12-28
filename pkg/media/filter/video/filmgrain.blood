@@ -17,6 +17,12 @@ pub struct FilmGrainOptions {
     pub seed: Option<u16> = .None
 }
 
+/// Advance the synthetic AV1 luma seed without depending on container timestamps.
+pub fn FilmGrainOptions.seed_at(opts: FilmGrainOptions, index: u32) -> u16 {
+    let base = opts.seed.unwrap_or(1)
+    ((base.to_u32() + 40503 * (index % 65536)) % 65536).to_u16()
+}
+
 /// Stateful film grain synthesizer maintaining the 8-slot AFGS1 parameter cache (`0..=7`).
 pub struct FilmGrainState {
     pub options: FilmGrainOptions
@@ -120,8 +126,7 @@ pub fn FilmGrainState.process(
         if k != 0 {
             // Constant luma scaling and no spatial AR correlation. Vary the
             // AV1 seed per displayed frame to avoid a stationary noise plate.
-            let base = state.options.seed.unwrap_or(1)
-            let seed = ((base.to_u32() + 40503 * state.index) % 65536).to_u16()
+            let seed = state.options.seed_at(state.index)
             let params = media.hdr.Av1FilmGrain {
                 apply_grain: true, grain_seed: seed
                 point_y_value: [0, 255], point_y_scaling: [k, k]

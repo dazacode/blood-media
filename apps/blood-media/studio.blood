@@ -10,6 +10,7 @@ priv extern service Studio {
     fn submit(id: u64, y: [u8], u: [u8], v: [u8], strides: [u64]) -> u32 = "bmedia_studio_submit"
     fn copy(id: u64, mut y: [u8], mut u: [u8], mut v: [u8]) -> u32 = "bmedia_studio_copy"
     fn close(id: u64) = "bmedia_studio_close"
+    fn grain(id: u64, table: [i16], limited: u32) -> u32 = "bmedia_studio_grain"
     fn taps(id: u64, values: [i16]) -> u32 = "bmedia_studio_taps"
     fn curve(id: u64, table: [f64]) -> u32 = "bmedia_studio_curve"
     fn voice_open(rate: u32, mix: u32, high: u32) -> u64 = "bmedia_voice_open"
@@ -60,6 +61,7 @@ priv enum StudioKind {
     HdrToSdr
     Detail
     Convolve
+    Grain
     Depth
 }
 
@@ -78,6 +80,7 @@ priv fn studio_effect_id(kind: StudioKind) -> u32 fails { media.core.Error } {
         .HdrToSdr => 9
         .Detail => 10
         .Convolve => 11
+        .Grain => 12
         .Blood | .Depth => fail .InvalidArgument
     }
 }
@@ -92,6 +95,8 @@ priv struct StudioNode {
     priv camera: Option<media.filter.CameraState> = .None
     priv denoiser: Option<media.filter.TemporalState> = .None
     priv taps: Vec<i16> = []
+    priv grain: media.filter.FilmGrainOptions = media.filter.FilmGrainOptions {}
+    priv tick: u32 = 0
     priv cube_path: str = ""
     priv cube_data: Vec<u8> = []
     priv reload: bool = false
@@ -173,6 +178,12 @@ priv fn studio_nodes(spec: str, limits: media.core.Limits) -> Vec<StudioNode> fa
                 node.kind = .Convolve
                 let fir = media.filter.parse_fir15x9_args(args, limits)?
                 node.taps = fir.coefficients().to_vec()
+            }
+            "mtlfilmgrain" => {
+                node.kind = .Grain
+                node.grain = media.filter.parse_filmgrain_args(args)?
+                if !node.grain.apply || !node.grain.strip || node.grain.strength == 0 { fail .InvalidArgument }
+                node.amount = node.grain.strength.to_u32()
             }
             "vtrotate" => {
                 node.kind = .Rotate
@@ -300,7 +311,7 @@ priv fn studio_mask(
 }
 
 priv fn studio_can_link(kind: StudioKind) -> bool {
-    kind is .Temporal | .Upscale | .Rotate | .Curves | .HdrToSdr | .Detail | .Convolve
+    kind is .Temporal | .Upscale | .Rotate | .Curves | .HdrToSdr | .Detail | .Convolve | .Grain
 }
 
 priv fn studio_render(
@@ -333,6 +344,17 @@ priv fn studio_render(
         node.height = frame.height
     }
     if node.width != frame.width || node.height != frame.height { fail .InvalidArgument }
+    if node.kind == .Grain {
+        // This processor handles the seeded, constant-strength 8-bit profile.
+        // Coded AV1 and AFGS1 instructions require the stateful Blood filter.
+        if !frame.side_data.is_empty() { fail .Unsupported }
+        let data = media.hdr.av1_luma_grain_pattern(
+            frame.width, frame.height, node.grain.seed_at(node.tick), limits,
+        )?
+        let restricted = if frame.color.range == .Limited { 1u32 } else { 0u32 }
+        if Studio.grain(node.id, data, restricted) == 0 { fail .Unsupported }
+        node.tick = (node.tick + 1) % 65536
+    }
     if node.kind == .Curves {
         try { studio_grade(mut node, limits)? } catch {
             e => {

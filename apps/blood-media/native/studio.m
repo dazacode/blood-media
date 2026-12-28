@@ -10,7 +10,7 @@
 #import "Camera.h"
 #import "Luma.h"
 
-enum { Temporal = 1, Upscale, Rotate, People, Subject, Histogram, Flow, Curves, HdrToSdr, Detail, Convolve };
+enum { Temporal = 1, Upscale, Rotate, People, Subject, Histogram, Flow, Curves, HdrToSdr, Detail, Convolve, Grain };
 enum { MAX_EFFECTS = 32 };
 static bool analyzes(uint32_t kind) { return kind >= People && kind <= Flow; }
 static const OSType p010 = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
@@ -231,7 +231,8 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
             return NO;
         case Detail:
         case Convolve:
-            detail = [[BMLuma alloc] initWithKernel:kind == Convolve settings:amount];
+        case Grain:
+            detail = [[BMLuma alloc] initWithKernel:kind != Detail settings:kind == Grain ? 0 : amount];
             output = image(width, height, nv12, nil);
             return detail && output;
         case HdrToSdr: {
@@ -289,7 +290,7 @@ static CVPixelBufferRef image(size_t w, size_t h, OSType fmt, NSDictionary *attr
     return NO;
 }
 - (BOOL)process {
-    if (kind == Detail || kind == Convolve) return [detail apply:input to:output];
+    if (kind == Detail || kind == Convolve || kind == Grain) return [detail apply:input to:output];
     if (kind == HdrToSdr) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         if (@available(macOS 15.0, *)) {
@@ -595,7 +596,7 @@ static BMediaEffect *lookupEffect(uint64_t id) {
 
 uint64_t bmedia_studio_open(uint32_t kind, uint32_t width, uint32_t height, uint32_t amount) {
     @autoreleasepool {
-        if (kind < Temporal || kind > Convolve || !width || !height || ((width | height) & 1) || width > 8192 || height > 8192 ||
+        if (kind < Temporal || kind > Grain || !width || !height || ((width | height) & 1) || width > 8192 || height > 8192 ||
             (uint64_t)width * height > 33554432) return 0;
         BMediaEffect *s = [BMediaEffect new];
         s->width = width;
@@ -703,5 +704,16 @@ uint32_t bmedia_studio_taps(uint64_t id, const int16_t *values, size_t count) {
         BMediaEffect *s = lookupEffect(id);
         if (!s || s->kind != Convolve) return 0;
         @synchronized(s) { return [s->detail setTaps:values count:count]; }
+    }
+}
+
+uint32_t bmedia_studio_grain(uint64_t id, const int16_t *table, size_t count, uint32_t limited) {
+    @autoreleasepool {
+        BMediaEffect *s = lookupEffect(id);
+        if (!s || s->kind != Grain || limited > 1 ||
+            count != 82 * 73 + ((s->width + 31) / 32) * ((s->height + 31) / 32)) return 0;
+        @synchronized(s) {
+            return [s->detail setGrain:table count:count strength:s->amount limited:limited != 0];
+        }
     }
 }

@@ -161,6 +161,19 @@ func testApple() throws {
         try effect("mtl" + spec, "gpu-\(i).y4m")
         try check(read("cpu-\(i).y4m") == read("gpu-\(i).y4m"), "Metal parity \(spec)")
     }
+    // The dimensions deliberately leave a partial final 32×32 stripe.
+    for (strength, seed) in [(43,59), (255,65535)] {
+        let spec = "filmgrain=strength=\(strength):seed=\(seed)"
+        try effect(spec, "cpu-grain-\(seed).y4m")
+        try effect("mtl" + spec, "gpu-grain-\(seed).y4m")
+        let accelerated = try planes("gpu-grain-\(seed).y4m")
+        let portable = try planes("cpu-grain-\(seed).y4m")
+        let untreated = try planes("src.y4m")
+        try check(accelerated == portable && accelerated != untreated, "AV1 grain parity \(spec)")
+        for i in 0..<accelerated.count {
+            try check(accelerated[i][area...] == untreated[i][area...], "synthetic luma grain changed UV")
+        }
+    }
     for move in ["identity", "mirror", "flip", "180", "90", "270", "transpose", "transverse"] {
         try effect("orient=\(move)", "cpu-\(move).y4m")
         try effect("vtrotate=\(move)", "vt-\(move).y4m")
@@ -175,7 +188,7 @@ func testApple() throws {
     let negative = try planes("split.y4m", height, width)
     let source = try planes("vt-90.y4m", height, width)
     try check(negative[0][0..<area] != source[0][0..<area], "LUT left luma unchanged")
-    print("PASS Metal transfer parity, 8 transforms and 705-knot Core Image chain")
+    print("PASS Metal clarity, FIR, seeded AV1 grain, 8 transforms and 705-knot Core Image chain")
 
     for name in ["cihistogram", "colorscope"] {
         let text = try effect(name, name + ".y4m")

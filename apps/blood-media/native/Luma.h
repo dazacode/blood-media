@@ -13,18 +13,52 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
         return int(round(y.read(at).r * 255.0f));
     }
 
+    // AV1 §7.18.3. The Blood host supplies the uncorrelated luma
+    // template and a raster of block offsets. Recreate the two-sample
+    // horizontal overlap before combining adjacent stripes vertically.
+    int mix_grain(int a, int b, int position) {
+        int w = position == 0 ? 27 : 17;
+        return clamp((w * a + (44 - w) * b + 16) >> 5, -128, 127);
+    }
+
+    int stripe_sample(device const short *pattern, int block, int col, int row, int x) {
+        int k = 82 * 73 + block;
+        int tap = col + 82 * row;
+        int g = pattern[int(pattern[k]) + tap];
+        if (x > 0 && col < 2)
+            g = mix_grain(int(pattern[int(pattern[k-1]) + tap + 32]), g, col);
+        return g;
+    }
+
+    int film_luma(device const short *pattern, uint width, uint2 xy) {
+        int columns = (width + 31) / 32;
+        int x = xy.x / 32, y = xy.y / 32, i = xy.x % 32, j = xy.y % 32;
+        int index = y * columns + x;
+        int g = stripe_sample(pattern, index, i, j, x);
+        if (y > 0 && j < 2) {
+            int above = stripe_sample(pattern, index - columns, i, j + 32, x);
+            g = mix_grain(above, g, j);
+        }
+        return g;
+    }
+
     kernel void live_luma(texture2d<float, access::read> y [[texture(0)]],
                           texture2d<float, access::read> uv [[texture(1)]],
                           texture2d<float, access::write> dstY [[texture(2)]],
                           texture2d<float, access::write> dstUV [[texture(3)]],
                           constant int *config [[buffer(0)]],
                           constant short *taps [[buffer(1)]],
+                          device const short *pattern [[buffer(2)]],
                           uint2 xy [[thread_position_in_grid]]) {
         uint width = y.get_width(), height = y.get_height();
         if (xy.x >= width || xy.y >= height) return;
         int2 p = int2(xy);
         int v = luma(y, p);
-        if (config[0]) {
+        if (config[0] == 2) {
+            int grain = film_luma(pattern, width, xy);
+            int noise = (config[1] * grain + 128) >> 8;
+            v = clamp(v + noise, config[2] ? 16 : 0, config[2] ? 235 : 255);
+        } else if (config[0]) {
             int sum = 0;
             for (int j = 0; j < 9; ++j) {
                 for (int i = 0; i < 15; ++i) {
@@ -52,6 +86,7 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
 @interface BMLuma : NSObject
 - (instancetype)initWithKernel:(BOOL)kernel settings:(uint32_t)value;
 - (BOOL)setTaps:(const int16_t *)coefficients count:(size_t)n;
+- (BOOL)setGrain:(const int16_t *)table count:(size_t)n strength:(uint32_t)strength limited:(BOOL)limited;
 - (BOOL)apply:(CVPixelBufferRef)src to:(CVPixelBufferRef)dst;
 @end
 
@@ -61,6 +96,7 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
     int _config[4];
     int16_t _taps[135];
     BOOL _ready;
+    id<MTLBuffer> _pattern;
 }
 - (instancetype)initWithKernel:(BOOL)kernel settings:(uint32_t)value {
     self = [super init];
@@ -84,6 +120,23 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
 - (BOOL)setTaps:(const int16_t *)coefficients count:(size_t)n {
     if (!_config[0] || !coefficients || n != 135) return NO;
     memcpy(_taps, coefficients, sizeof _taps);
+    _ready = YES;
+    return YES;
+}
+
+- (BOOL)setGrain:(const int16_t *)table count:(size_t)n strength:(uint32_t)strength limited:(BOOL)limited {
+    if (!table || strength == 0 || strength > 255 || n <= 82 * 73 || n > 82 * 73 + 256 * 256) return NO;
+    // Bound every 34x34 window, including partial blocks at the bottom right.
+    for (size_t i = 82 * 73; i < n; ++i)
+        if (table[i] < 0 || table[i] % 82 > 39 || table[i] / 82 > 39) return NO;
+    if (!_pattern || _pattern.length != sizeof *table * n)
+        _pattern = [_queue.device newBufferWithLength:sizeof *table * n options:MTLResourceStorageModeShared];
+    if (!_pattern || !_pattern.contents) return NO;
+    memcpy(_pattern.contents, table, n * sizeof *table);
+    _config[0] = 2;
+    _config[1] = strength;
+    _config[2] = !!limited;
+    _config[3] = 0;
     _ready = YES;
     return YES;
 }
@@ -112,6 +165,8 @@ static NSString *const lumaSource = @"#include <metal_stdlib>\n" BM_SOURCE(
     for (int i = 0; i < 4; ++i) [run setTexture:textures[i] atIndex:i];
     [run setBytes:_config length:sizeof _config atIndex:0];
     [run setBytes:_taps length:sizeof _taps atIndex:1];
+    if (_pattern) [run setBuffer:_pattern offset:0 atIndex:2];
+    else [run setBytes:_taps length:sizeof _taps atIndex:2];
     MTLSize groups = MTLSizeMake((textures[0].width + 15) / 16, (textures[0].height + 15) / 16, 1);
     [run dispatchThreadgroups:groups threadsPerThreadgroup:MTLSizeMake(16,16,1)];
     [run endEncoding];

@@ -13,6 +13,9 @@ typedef struct {
 bool BMPrepare(BMSamples *s, uint32_t w, uint32_t h, uint32_t num, uint32_t den, bool pq);
 void BMRelease(BMSamples *s);
 
+/// Anchor both streams to the first available sample on the shared OBS timeline.
+void BMPrime(AVSampleBufferRenderSynchronizer *clock, CMSampleBufferRef first);
+
 CMSampleBufferRef BMVideo(BMSamples *s, const uint8_t *y, size_t sy, const uint8_t *uv, size_t sc,
                           uint64_t ns) CF_RETURNS_RETAINED;
 CMSampleBufferRef BMAudio(BMSamples *s, const void *pcm, uint32_t frames, uint64_t ns) CF_RETURNS_RETAINED;

@@ -13,11 +13,19 @@ matching the host ABI. The include path must contain `obs-module.h`,
 
 ```sh
 make -C apps/blood-media/obs test
+make -C apps/blood-media/obs render-test
 make -C apps/blood-media/obs OBS_CPPFLAGS="-I$OBS_SDK/include/obs -I$OBS_SDK/include" host-test
 ```
 
 The first target tests audio and video packing offline using Apple frameworks.
-The second builds and ad hoc signs a development bundle in
+The optional `render-test` feeds an offscreen AVFoundation layer at 60 Hz for
+ten seconds per signal. It tries 600 NV12 SDR and 600 P010 PQ frames at
+3840 × 2160. It checks renderer state and media clock progress, counts
+queue and pool stalls and requires at least 99% acceptance on an idle Mac.
+These numbers cover local enqueueing. They cannot measure scanout or
+wireless playback.
+
+The `host-test` target builds and ad hoc signs a development bundle in
 `build/obs/blood-media-airplay.plugin`, starts a headless instance of the
 installed OBS frameworks, registers the module and checks that an unselected
 output cannot start. Pass `OBS_FRAMEWORKS=/path/to/OBS.app/Contents/Frameworks`
@@ -48,6 +56,10 @@ preserves PQ samples without inventing mastering or content-light metadata.
 OBS owns the raw planes until the callback returns, so the adapter copies
 them to a bounded Core Video pool. Stereo PCM uses 48 kHz float. Audio and
 video use OBS timestamps and a common AVFoundation render synchronizer.
+The first accepted sample sets a 1/30 second lead for both tracks. At
+60 Hz this schedules two video frames ahead. A longer lead can fill the
+renderer queue before it begins releasing samples. If the video renderer
+or eight-surface pool is full, the output counts a drop and returns to OBS.
 
 This path uses the macOS extended-display route. It relies on macOS to
 negotiate the wireless connection. The receiver determines delivered

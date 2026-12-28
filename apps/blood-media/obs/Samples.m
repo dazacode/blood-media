@@ -1,5 +1,13 @@
 #import "Samples.h"
 
+void BMPrime(AVSampleBufferRenderSynchronizer *clock, CMSampleBufferRef first) {
+    // At 60 Hz a 100 ms preroll needs six queued frames before playback
+    // even starts. A renderer can stop requesting samples sooner than that.
+    // Lead by two 60 Hz video ticks on the shared audio/video timeline.
+    CMTime host = CMTimeAdd(CMClockGetTime(CMClockGetHostTimeClock()), CMTimeMake(1, 30));
+    [clock setRate:1 time:CMSampleBufferGetPresentationTimeStamp(first) atHostTime:host];
+}
+
 void BMRelease(BMSamples *s) {
     if (s->pool) CVPixelBufferPoolRelease(s->pool);
     if (s->audio) CFRelease(s->audio);

@@ -167,9 +167,7 @@ static NSString *airPlayAudio(void) {
 - (void)enqueue:(CMSampleBufferRef)buf on:(id<AVQueuedSampleBufferRendering>)renderer {
     if (!buf) { ++dropped; return; }
     if (!primed) {
-        // Audio and video timestamps are both nanoseconds on the OBS clock.
-        CMTime host = CMTimeAdd(CMClockGetTime(CMClockGetHostTimeClock()), CMTimeMake(1, 10));
-        [clock setRate:1 time:CMSampleBufferGetPresentationTimeStamp(buf) atHostTime:host];
+        BMPrime(clock, buf);
         primed = true;
     }
     [renderer enqueueSampleBuffer:buf];

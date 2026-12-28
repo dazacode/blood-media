@@ -6,7 +6,7 @@ FLAGS := -mmacosx-version-min=14.0 -fobjc-arc -Wall -Wextra -Werror -Wno-unused-
 LIBS := -framework Foundation -framework AVFoundation -framework CoreVideo -framework CoreMedia \
         -framework CoreAudio -framework CoreGraphics -framework AppKit -framework QuartzCore
 
-.PHONY: all test host-test
+.PHONY: all test render-test host-test
 all: $(BINARY)
 
 # libobs and its frontend are provided by the OBS host at bundle load time.
@@ -23,6 +23,14 @@ test: $(OUT)/samples-test
 $(OUT)/samples-test: Samples.m Samples.h SamplesTest.m
 	mkdir -p "$(OUT)"
 	xcrun clang $(FLAGS) Samples.m SamplesTest.m $(LIBS) -o "$@"
+
+# Wall-clock pacing requires a real macOS rendering environment.
+render-test: $(OUT)/render-test
+	"$<"
+
+$(OUT)/render-test: Samples.m Samples.h RenderTest.m
+	mkdir -p "$(OUT)"
+	xcrun clang $(FLAGS) -O2 Samples.m RenderTest.m $(LIBS) -o "$@"
 
 # Validate the actual module entry points in the official macOS libobs
 # runtime. Only uses a generated blank program and an unselected output.

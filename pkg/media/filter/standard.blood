@@ -49,6 +49,7 @@ priv enum FstdNodeState {
     FilmGrain(FilmGrainState)
     Subtitles(SubtitlesState)
     Atempo(AtempoState)
+    Voice(VoiceState)
     Scale(ScaleCache)
     ColorSpace(ColorSpaceCache)
     ToneMap(ToneMapCache)
@@ -209,10 +210,10 @@ pub fn is_standard_filter(name: str) -> bool {
         | "colorscope" | "autoswitch"
         // Metrics
         | "psnr" | "ssim" | "xpsnr"
-        // Audio & spatial (13 + 1 alias)
+        // Audio & spatial
         | "aresample" | "volume" | "loudnorm" | "ebur128" | "pan" | "equalizer"
         | "acompressor" | "atempo" | "convolver" | "afir" | "binaural" | "iamf_render"
-        | "ambi_rotate" | "sine" => true
+        | "ambi_rotate" | "sine" | "broadcast" | "speechgate" => true
         _ => false
     }
 }
@@ -1038,6 +1039,26 @@ impl Handler for StandardHandler {
                 let opts = parse_dv_convert_args(context.args)?
                 StepOutput.single(.Video(apply_dv_convert(vf, opts, context.limits)?))
             }
+            "broadcast" | "speechgate" => {
+                fstd_expect_pad0(context)?
+                let af = fstd_expect_audio(move frame)?
+                let (slot, st) = fstd_take_state(mut handler, context.node_id)
+                let voice = match st {
+                    .Voice(s) => move s
+                    .Empty => VoiceState.new(parse_voice_args(context.args, context.filter_name == "speechgate")?, context.limits)?
+                    other => {
+                        handler.states[slot] = move other
+                        fail .InvalidArgument
+                    }
+                }
+                let emitted = try {
+                    voice.process(move af, context.limits)?
+                } catch {
+                    e => { handler.states[slot] = .Voice(move voice); fail e }
+                }
+                handler.states[slot] = .Voice(move voice)
+                fstd_wrap_audio_vec(move emitted)
+            }
             "atempo" => {
                 fstd_expect_pad0(context)?
                 let af = fstd_expect_audio(move frame)?
@@ -1194,6 +1215,13 @@ impl Handler for StandardHandler {
                 }
                 handler.states[slot] = .Bwdif(move bw)
                 fstd_wrap_video_vec(move flushed)
+            }
+            .Voice(voice) => {
+                let drained = try { voice.flush(context.limits)? } catch {
+                    e => { handler.states[slot] = .Voice(move voice); fail e }
+                }
+                handler.states[slot] = .Voice(move voice)
+                fstd_wrap_audio_vec(move drained)
             }
             .Atempo(at) => {
                 let flushed = try {

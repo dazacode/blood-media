@@ -138,26 +138,52 @@ priv fn live_blend_block(
     }
 }
 
+/// Offset from a current 16 by 16 luma block to the matching location in
+/// the preceding frame. Coordinates are in pixels, positive down and right.
+@derive(Copy, Show)
+pub struct MotionVector {
+    pub dx: i16
+    pub dy: i16
+}
+
 /// Consume one frame and return it immediately. The feedback buffer is a
 /// tightly packed copy, independent of the producer's strides or pool lease.
 pub fn TemporalState.process(
     mut state: TemporalState, move frame: media.core.VideoFrame, limits: media.core.Limits,
 ) -> media.core.VideoFrame fails { media.core.Error } {
+    state.process_flow(move frame, [], limits)?
+}
+
+/// Optional host motion field in raster block order. Empty requests internal
+/// motion estimation. Validate supplied vectors against the actual source
+/// before trusting them, including at cuts and at partially covered borders.
+pub fn TemporalState.process_flow(
+    mut state: TemporalState, move frame: media.core.VideoFrame, vectors: [MotionVector], limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
     let lay = live_validate(frame, limits)?
     if frame.interlaced { fail .Unsupported }
+    let cols = (frame.width.to_u64() + 15) / 16
+    let rows = (frame.height.to_u64() + 15) / 16
+    if !vectors.is_empty() && vectors.len() != cols * rows { fail .InvalidArgument }
     if state.options.strength == 0.0 { return frame }
     let bytes = fv2_packed_frame_bytes(frame.width, frame.height, lay, limits)?
     media.core.check_byte_limit(fv_checked_mul(bytes, 2)?, limits.max_output_bytes)?
     if state.previous is .Some(prev) && live_history_compatible(frame, prev) {
         // Estimate all vectors before writing, so neighboring blocks cannot
         // feed back current-tick output into the motion search.
-        let cols = (frame.width.to_u64() + 15) / 16
-        let rows = (frame.height.to_u64() + 15) / 16
         media.core.check_byte_limit(cols * rows * 24, limits.max_frame_bytes)?
         let field: Vec<BlockMotion> = Vec.with_capacity(cols * rows)
         for y in 0u64..rows {
             for x in 0u64..cols {
-                field.push(live_motion(frame, prev, lay, x * 16, y * 16, state.options.search.to_i64()))
+                if vectors.is_empty() {
+                    field.push(live_motion(frame, prev, lay, x * 16, y * 16, state.options.search.to_i64()))
+                } else {
+                    let v = vectors[y * cols + x]
+                    let dx = v.dx.to_i64()
+                    let dy = v.dy.to_i64()
+                    let error = live_block_cost(frame, prev, lay, x * 16, y * 16, dx, dy)
+                    field.push(BlockMotion { dx, dy, error })
+                }
             }
         }
         for y in 0u64..rows {

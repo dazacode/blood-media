@@ -1,0 +1,62 @@
+namespace media.filter
+
+test "live graph multiple readers reuse one processed tick and one scope attachment" {
+    let limits = media.core.Limits.strict()
+    let g = LiveGraph.new("[camera]temporaldenoise=strength=0.75:threshold=24,colorscope[out]", 0, limits)?
+    assert g.inputs().len() == 1 && g.outputs()[0].label == "out"
+    assert g.output(0).is_none()
+    assert g.process(0, [.Video(live_gray(10, 8, 100, 4))])?
+    for _ in 0..5 {
+        let .Some(.Video(v)) = g.output(0) else { assert false; return }
+        assert v.planes[0][0] == 100 && v.side_data.len() == 2
+        assert g.output_tick() == .Some(0)
+    }
+    assert g.output(1).is_none()
+    assert (try g.process(0, [.Video(live_gray(10, 8, 255, 5))])).is_err()
+    assert g.output_tick() == .Some(0)
+    assert g.process(1, [.Video(live_gray(10, 8, 108, 5))])?
+    let .Some(.Video(v2)) = g.output(0) else { assert false; return }
+    assert v2.planes[0][0] > 100 && v2.planes[0][0] < 108
+    let batch = g.take()
+    assert batch.len() == 1 && g.output(0).is_none()
+    assert !g.drain()?
+    assert (try g.process(2, [.Video(live_gray(10, 8, 108, 5))])).is_err()
+    g.reset()
+    assert g.process(0, [.Video(live_gray(10, 8, 108, 5))])?
+    let .Some(.Video(v3)) = g.output(0) else { assert false; return }
+    assert v3.planes[0][0] == 108
+}
+
+test "live graph bounded delay releases synchronized preview and program with a drainable tail" {
+    let lim = media.core.Limits.strict()
+    let spec = "[cam]orient=90,split=2[main][preview];[preview]edgescale=12:16[large]"
+    let g = LiveGraph.new(spec, 2, lim)?
+    assert g.outputs().len() == 2
+    for i in 0u64..5 {
+        let ready = if i < 3 { g.process(i, [.Video(live_gray(8, 6, i.to_u8(), i.to_i64()))])? }
+                    else { g.drain()? }
+        if !ready { assert i < 2; continue }
+        assert g.output_tick() == .Some(i - 2)
+        let .Some(.Video(a)) = g.output(0) else { assert false; return }
+        let .Some(.Video(b)) = g.output(1) else { assert false; return }
+        assert a.width == 6 && b.width == 12 && b.height == 16
+        assert a.timing.pts == .Some((i - 2).to_i64()) && a.timing == b.timing
+        assert b.planes[0][0] == (i - 2).to_u8()
+    }
+    assert !g.drain()?
+}
+
+test "live graph rejects hidden lookahead, duplicate pads and over-budget delayed ticks" {
+    let lim = media.core.Limits.strict()
+    assert (try LiveGraph.new("[a]fps=60[out]", 0, lim)).is_err()
+    assert (try LiveGraph.new("[a]autoswitch[out]", 0, lim)).is_err()
+    assert (try LiveGraph.new("[a]null[o]", std.u32.MAX, lim)).is_err()
+    let tiny = media.core.Limits { max_output_bytes: 200, ..lim }
+    let queue = LiveGraph.new("[a]null[o]", 2, tiny)?
+    assert !queue.process(1, [.Video(live_gray(10, 10, 1, 0))])?
+    assert (try queue.process(2, [.Video(live_gray(10, 10, 2, 1))])) is .Err(media.core.Error.LimitExceeded)
+    assert (try queue.drain()).is_err()
+    queue.reset()
+    assert !queue.process(1, [.Video(live_gray(10, 10, 3, 2))])?
+    assert queue.drain()? && queue.output_tick() == .Some(1)
+}

@@ -93,3 +93,18 @@ test "fuzz live camera frame sizes and denoiser parameters" (_seed: u64, mut ran
     let parsed = try parse_temporal_args([Arg { key: .Some("search"), value: "$raw" }])
     assert parsed.is_ok() == (raw <= 8)
 }
+
+test "live motion field rejects truncated grids without changing history and uses supplied offsets" {
+    let limits = media.core.Limits.strict()
+    let t = TemporalState.new(TemporalOptions { threshold: 20, strength: 1.0 })?
+    let ref = live_gray(17, 16, 100, 0)
+    for y in 0u64..16 { for x in 0u64..17 { ref.planes[0][17*y+x] = if x % 2 == 0 { 210 } else { 80 } } }
+    let _ = t.process(move ref, limits)?
+    let vector = MotionVector { dx: 1, dy: 0 }
+    assert (try t.process_flow(live_gray(17, 16, 88, 1), [vector], limits)).is_err()
+    let cur = live_gray(17, 16, 88, 1)
+    for y in 0u64..16 { for x in 0u64..17 { cur.planes[0][17*y+x] = if x % 2 == 0 { 88 } else { 218 } } }
+    let filtered = t.process_flow(move cur, [vector, MotionVector { dx: -1, dy: 0 }], limits)?
+    assert filtered.planes[0][0] < 88 && filtered.planes[0][1] < 218
+    assert filtered.timing.pts == .Some(1)
+}

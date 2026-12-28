@@ -1,0 +1,87 @@
+namespace media.filter
+
+test "broadcast reconstructs boundaries across arbitrary packet splits and keeps each attachment" {
+    let lim = media.core.Limits.strict()
+    let st = VoiceState.new(VoiceOptions { mix: 0.0, suppress: 24.0 }, lim)?
+    let sizes: Vec<u64> = [1, 17, 234, 1, 512, 61, 7, 1]
+    let seen: Vec<media.core.AudioFrame> = []
+    let total = 0u64
+    for i in 0..sizes.len() {
+        let packet = fa_t_make_frame(fa2_t_make_sine(48_000, 611.0, sizes[i], 2), 48_000, .F64p, .Stereo)?
+        packet.timing.pts = .Some(70 + total.to_i64())
+        packet.side_data.push(media.core.SideData { kind: .Opaque, tag: "packet", data: [i.to_u8()] })
+        let frames = st.process(move packet, lim)?
+        for f in move frames { seen.push(move f) }
+        total += sizes[i]
+        if total < 512 { assert seen.is_empty() }
+    }
+    for f in move st.flush(lim)? { seen.push(move f) }
+    assert st.flush(lim)?.is_empty()
+    assert seen.len() == sizes.len()
+    let pts: i64 = 70
+    for i in 0..sizes.len() {
+        assert seen[i].timing.pts == .Some(pts) && seen[i].sample_count.to_u64() == sizes[i]
+        assert seen[i].side_data.len() == 1 && seen[i].side_data[0].data[0] == i.to_u8()
+        let got = fa_frame_to_planar(seen[i], lim)?
+        let want = fa2_t_make_sine(48_000, 611.0, sizes[i], 2)
+        for c in 0u64..2 {
+            for k in 0..sizes[i] { assert std.f64.abs(got[c][k] - want[c][k]) < 1e-10 }
+        }
+        pts += sizes[i].to_i64()
+    }
+}
+
+priv fn voice_t_ratio(spec: str, frequency: f64, gain: f64) -> f64 fails { media.core.Error } {
+    let lim = media.core.Limits.strict()
+    let ex = Executor.from_spec(spec, lim)?
+    let h = StandardHandler.new()
+    let s = fa2_t_make_sine(48_000, frequency, 1553, 1)
+    for i in 0..s[0].len() { s[0][i] *= gain }
+    let af = fa_t_make_frame(s, 48_000, .F64p, .Mono)?
+    ex.push_frame(0, 0, .Audio(move af))?
+    let _ = ex.flush_with(mut h)?
+    let .Some(.Audio(out)) = ex.pull_frame(0, 0) else { fail .Malformed }
+    assert out.sample_count == 1553 && out.timing.pts == .Some(0)
+    assert ex.pull_frame(0, 0).is_none()
+    let planar = fa_frame_to_planar(out, lim)?
+    let a = 0.0
+    let b = 0.0
+    for i in 512u64..1280 {
+        a += planar[0][i] * planar[0][i]
+        b += s[0][i] * s[0][i]
+    }
+    std.f64.sqrt(a / b)
+}
+
+test "broadcast linked spectral EQ boosts presence and reduces loud sibilants" {
+    let ratio = voice_t_ratio("broadcast=presence=6:deess=0", 3000.0, 0.3)?
+    assert ratio >= 1.90 && ratio <= 2.01
+    let hot = voice_t_ratio("broadcast=presence=0:deess=9", 7031.25, 0.8)?
+    let soft = voice_t_ratio("broadcast=presence=0:deess=9", 7031.25, 0.001)?
+    assert hot < 0.65 && soft > 0.99
+    let suppressed = voice_t_ratio("speechgate=suppress=24", 750.0, 0.0001)?
+    let voice = voice_t_ratio("speechgate=suppress=24", 750.0, 0.7)?
+    assert suppressed < 0.1 && voice > 0.95
+}
+
+test "broadcast rejects malformed packets and limits before mutating history" {
+    let lim = media.core.Limits.strict()
+    let tiny = media.core.Limits { max_output_bytes: 10, ..lim }
+    assert (try VoiceState.new(VoiceOptions {}, tiny)).is_err()
+    let st = VoiceState.new(VoiceOptions {}, lim)?
+    let first = fa_t_make_frame([[0.5]], 8000, .S16, .Mono)?
+    let _ = st.process(first.clone(), lim)?
+    let bad = first.clone()
+    bad.planes[0].clear()
+    assert (try st.process(move bad, lim)).is_err()
+    let mismatch = first.clone()
+    mismatch.sample_rate = 44100
+    assert (try st.process(move mismatch, lim)).is_err()
+    assert (try st.process(first.clone(), tiny)).is_err()
+    let out = st.flush(lim)?
+    assert out.len() == 1 && out[0].sample_count == 1
+    assert (try st.process(move first, lim)).is_err()
+    for key in ["mix", "threshold", "deess", "presence", "suppress", "warmth", "missing"] {
+        assert (try parse_voice_args([Arg { key: .Some(key.clone()), value: "999" }], false)).is_err()
+    }
+}

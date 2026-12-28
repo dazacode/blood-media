@@ -48,6 +48,8 @@ pub fn filters() -> Vec<media.core.FilterDescriptor> {
     out.push(f("pan", .Audio, "Arbitrary channel rematrixing", .ReadWrite, 2, "pkg/media/filter/audio"))
     out.push(f("equalizer", .Audio, "Parametric biquad EQ / HPF / LPF / shelf", .ReadWrite, 3, "pkg/media/filter/audio"))
     out.push(f("acompressor", .Audio, "Dynamic range compressor / limiter", .ReadWrite, 3, "pkg/media/filter/audio"))
+    out.push(f("speechgate", .Audio, "Adaptive frequency-domain noise suppression", .Experimental, 3, "pkg/media/filter/audio"))
+    out.push(f("broadcast", .Audio, "Linked dynamic spectral voice EQ and de-essing", .Experimental, 3, "pkg/media/filter/audio"))
     out.push(f("atempo", .Audio, "Time-stretch preserving pitch", .ReadWrite, 3, "pkg/media/filter/audio"))
     out.push(f("convolver", .Audio, "Partitioned FFT FIR convolution (reverb / SOFA HRIR)", .ReadWrite, 3, "pkg/media/filter/audio"))
     out.push(f("iamf_render", .Audio, "Render IAMF / OAR spatial scene to speakers or binaural", .ReadWrite, 3, "pkg/media/filter/audio"))

@@ -921,7 +921,6 @@ priv fn conv_capture(
                         let eff_codec = codec ?? media.core.CodecId.Unknown
                         let is_ogg_trim = (in_fmt is .Ogg) && (st.codec is .Vorbis)
                         if (codec.is_some() || fspec.is_some()) && !(eff_codec is .Flac) && !is_ogg_trim {
-                            let (hw_cfg, hw_req, primary_b) = conv_build_hw_config(ca, if is_v { hw_enc_b } else { .None }, allow_emulated, is_v)
                             let spec = media.pipeline.OutputStreamSpec {
                                 input_index: 0u32
                                 stream_index: pairs[0].1
@@ -944,6 +943,12 @@ priv fn conv_capture(
                                 gop_size: if is_v { ca.gop_size } else { .None }
                                 hw_encode_backend: if is_v { hw_enc_b } else { .None }
                             }
+                            // Raw Y4M -> BWDIF -> AVI needs no hardware codec. Implicit
+                            // macOS probing would skip the bounded writer and buffer the clip.
+                            let raw_avi = out_fmt is .Avi && media.pipeline.can_stream_raw_avi(in_fmt, spec, s_limits)?
+                            let (hw_cfg, hw_req, primary_b) = conv_build_hw_config(
+                                ca, if is_v { hw_enc_b } else { .None }, allow_emulated, is_v && !raw_avi,
+                            )
                             let scfg = media.pipeline.StreamTranscodeConfig {
                                 input_format: in_fmt
                                 output_format: out_fmt
@@ -956,7 +961,7 @@ priv fn conv_capture(
                                 hw: move hw_cfg
                                 limits: s_limits.clone()
                             }
-                            if !(out_fmt is .Avi) || (!hw_req && media.pipeline.can_stream_raw_avi(in_fmt, scfg.spec, s_limits)?) {
+                            if !(out_fmt is .Avi) || (raw_avi && !hw_req) {
                                 let stats_r: Result<media.pipeline.TranscodeStats, media.core.Error> = try {
                                     provide { media.io.fs.Source.File(ia0.path) } {
                                         if out_fmt is .Avi {

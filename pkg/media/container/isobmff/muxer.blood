@@ -91,6 +91,17 @@ pub fn Mp4Muxer.flush_to_sink(mut m: Mp4Muxer) needs { media.io.Sink } fails { m
     media.io.Sink.flush()?
 }
 
+/// Updates `AudioParams.trailing_padding` for `stream_index` before `write_trailer` emits `moov`.
+pub fn Mp4Muxer.set_audio_trailing_padding(mut m: Mp4Muxer, stream_index: u32, trailing_padding: u32) {
+    let si = stream_index.to_u64()
+    if si >= m.tracks.len() { return }
+    if m.tracks[si].stream.params is .Audio(ap) {
+        let ap2 = ap
+        ap2.trailing_padding = trailing_padding
+        m.tracks[si].stream.params = .Audio(ap2)
+    }
+}
+
 impl MemoryMuxer for Mp4Muxer {
     fn from_options(options: MuxOptions) -> Mp4Muxer fails { media.core.Error } {
         Mp4Muxer {
@@ -464,9 +475,41 @@ priv fn mp4_mux_finalize_fast_start(mut m: Mp4Muxer) fails { media.core.Error } 
     m.mdat_buf.clear()
 }
 
+priv fn mp4_scale_audio_pad(pad: u32, sample_rate: u32, timescale: u32) -> u64 fails { media.core.Error } {
+    if pad == 0 { return 0 }
+    if sample_rate > 0 && sample_rate != timescale && timescale > 0 {
+        let stb = media.core.Rational { num: 1, den: sample_rate.to_i64() }
+        let ttb = media.core.Rational { num: 1, den: timescale.to_i64() }
+        let r = media.core.rescale_ts(pad.to_i64(), stb, ttb, .NearHalfUp)?
+        if r > 0 { r.to_u64() } else { 0 }
+    } else {
+        pad.to_u64()
+    }
+}
+
+// A negative DTS already expresses priming on a copied track. Only apply
+// explicit encoder padding to AAC starting at media time zero.
+priv fn mp4_aac_padding(track: Mp4MuxTrack, duration: u64) -> (u64, u64) fails { media.core.Error } {
+    if !(track.stream.codec is .Aac) || track.samples.is_empty() || track.samples[0].dts != 0 {
+        return (0, 0)
+    }
+    let .Audio(ap) = track.stream.params else { return (0, 0) }
+    let head = mp4_scale_audio_pad(ap.initial_padding, ap.sample_rate, track.timescale)?
+    let tail = mp4_scale_audio_pad(ap.trailing_padding, ap.sample_rate, track.timescale)?
+    if head >= duration || tail >= duration - head { return (0, 0) }
+    (head, tail)
+}
+
 priv fn mp4_pick_movie_timescale(tracks: [Mp4MuxTrack]) -> u32 {
     for i in 0..tracks.len() {
-        if !tracks[i].samples.is_empty() && tracks[i].samples[0].dts > 0 {
+        if tracks[i].samples.is_empty() { continue }
+        let dts = tracks[i].samples[0].dts
+        // A millisecond movie clock can round away samples in an AAC edit.
+        let aac_edit = (tracks[i].stream.codec is .Aac) && match tracks[i].stream.params {
+            .Audio(ap) => dts < 0 || ap.initial_padding > 0 || ap.trailing_padding > 0
+            _ => false
+        }
+        if dts > 0 || aac_edit {
             if tracks.len() == 1 {
                 return tracks[0].timescale
             }
@@ -630,31 +673,19 @@ priv fn mp4_build_moov(
     use_co64: bool,
     fragmented: bool,
 ) -> Vec<u8> fails { media.core.Error } {
-    // Compute movie duration (in `movie_timescale`).
-    let mtb = media.core.Rational { num: 1, den: movie_timescale.to_i64() }
+    // Both headers and the edit list must use the same rounded movie ticks.
+    let timings: Vec<Mp4TrackTiming> = []
     let movie_dur: u64 = 0
-    if !fragmented {
-        for i in 0..tracks.len() {
-            let td = mp4_track_media_duration(tracks[i].samples)?
-            let vis = mp4_track_visible_duration(tracks[i].samples, td)?
-            let delay: i64 = if !tracks[i].samples.is_empty() && tracks[i].samples[0].dts > 0 {
-                tracks[i].samples[0].dts
-            } else {
-                0
-            }
-            let total_t = mp4_checked_add_i64(mp4_u64_to_i64_checked(vis)?, delay)?
-            let ttb = media.core.Rational { num: 1, den: tracks[i].timescale.to_i64() }
-            let md = media.core.rescale_ts(total_t, ttb, mtb, .NearHalfUp)?
-            if md > 0 && md.to_u64() > movie_dur {
-                movie_dur = md.to_u64()
-            }
-        }
+    for i in 0..tracks.len() {
+        let timing = if fragmented { Mp4TrackTiming {} } else { mp4_track_timing(tracks[i], movie_timescale)? }
+        if timing.track_dur > movie_dur { movie_dur = timing.track_dur }
+        timings.push(timing)
     }
     let out = std.bytes.Bytes.new()
     let moov_start = mp4_begin_box(mut out, MP4_MOOV)
     mp4_write_mvhd(mut out, movie_timescale, movie_dur, (tracks.len() + 1).to_u32())?
     for i in 0..tracks.len() {
-        mp4_write_trak(mut out, tracks[i], movie_timescale, chunk_offset_base, use_co64, fragmented)?
+        mp4_write_trak(mut out, tracks[i], timings[i], chunk_offset_base, use_co64, fragmented)?
     }
     if fragmented {
         let mvex_start = mp4_begin_box(mut out, MP4_MVEX)
@@ -705,42 +736,85 @@ priv fn mp4_write_mvhd(mut out: std.bytes.Bytes, timescale: u32, duration: u64, 
     mp4_end_box(mut out, start)?
 }
 
-priv fn mp4_track_visible_duration(samples: [Mp4MuxSample], media_dur: u64) -> u64 fails { media.core.Error } {
-    if samples.is_empty() || media_dur == 0 {
-        return 0
-    }
-    if samples[0].dts < 0 {
+// Media duration and media_time are in track ticks. The two edits and
+// track duration use movie ticks, with track_dur = delay + segment.
+@derive(Copy)
+priv struct Mp4TrackTiming {
+    pub media_dur: u64 = 0
+    pub media_time: u64 = 0
+    pub delay: u64 = 0
+    pub segment: u64 = 0
+    pub track_dur: u64 = 0
+    pub edit: bool = false
+    pub audio_roll: bool = false
+}
+
+priv fn mp4_track_timing(track: Mp4MuxTrack, movie_timescale: u32) -> Mp4TrackTiming fails { media.core.Error } {
+    let samples = track.samples
+    if samples.is_empty() { return Mp4TrackTiming {} }
+    let media_dur = mp4_track_media_duration(samples)?
+    let first_dts = samples[0].dts
+    let visible = media_dur
+    let delay_ticks: i64 = 0
+    let media_time: u64 = 0
+    let mode: media.core.Rounding = .NearHalfUp
+    if first_dts == 0 {
+        let (head, tail) = mp4_aac_padding(track, media_dur)?
+        visible = media_dur - head - tail
+        media_time = head
+    } else {
+        let min_pts = samples[0].pts
         let max_end: i64 = 0
         for i in 0..samples.len() {
-            let e = mp4_checked_add_i64(samples[i].pts, samples[i].duration.to_i64())?
-            if e > max_end { max_end = e }
+            if samples[i].pts < min_pts { min_pts = samples[i].pts }
+            let end = mp4_checked_add_i64(samples[i].pts, samples[i].duration.to_i64())?
+            if end > max_end { max_end = end }
         }
-        if max_end > 0 {
-            return max_end.to_u64()
+        if first_dts < 0 {
+            if first_dts == MP4_I64_MIN { fail .LimitExceeded }
+            media_time = (-first_dts).to_u64()
+            if max_end > 0 { visible = max_end.to_u64() }
+        } else {
+            delay_ticks = first_dts
+            if min_pts > first_dts {
+                // Decode starts before the first displayable picture. Count the
+                // composition delay once, and keep the final reordered picture.
+                delay_ticks = min_pts
+                media_time = (min_pts - first_dts).to_u64()
+                let span = mp4_checked_sub_i64(max_end, min_pts)?
+                if span > 0 && span.to_u64() > visible { visible = span.to_u64() }
+                mode = .Up
+            }
         }
     }
-    media_dur
+    let ttb = media.core.Rational { num: 1, den: track.timescale.to_i64() }
+    let mtb = media.core.Rational { num: 1, den: movie_timescale.to_i64() }
+    let delay = media.core.rescale_ts(delay_ticks, ttb, mtb, .NearHalfUp)?
+    let segment = media.core.rescale_ts(mp4_u64_to_i64_checked(visible)?, ttb, mtb, mode)?
+    let total = mp4_checked_add_i64(delay, segment)?
+    if delay < 0 || segment < 0 { fail .LimitExceeded }
+    Mp4TrackTiming {
+        media_dur: media_dur
+        media_time: media_time
+        delay: delay.to_u64()
+        segment: segment.to_u64()
+        track_dur: total.to_u64()
+        edit: first_dts < 0 || delay > 0 || media_time > 0 || visible < media_dur
+        audio_roll: first_dts == 0 && media_time > 0
+    }
 }
 
 priv fn mp4_write_trak(
     mut out: std.bytes.Bytes,
     track: Mp4MuxTrack,
-    movie_timescale: u32,
+    timing: Mp4TrackTiming,
     chunk_offset_base: u64,
     use_co64: bool,
     fragmented: bool,
 ) fails { media.core.Error } {
     let s = track.stream
-    let media_dur: u64 = if fragmented { 0 } else { mp4_track_media_duration(track.samples)? }
-    let vis_media: u64 = if fragmented { 0 } else { mp4_track_visible_duration(track.samples, media_dur)? }
-    let ttb = media.core.Rational { num: 1, den: track.timescale.to_i64() }
-    let mtb = media.core.Rational { num: 1, den: movie_timescale.to_i64() }
-    let track_dur_movie: u64 = if vis_media > 0 {
-        let md = media.core.rescale_ts(mp4_u64_to_i64_checked(vis_media)?, ttb, mtb, .NearHalfUp)?
-        if md > 0 { md.to_u64() } else { 0 }
-    } else {
-        0
-    }
+    let media_dur = timing.media_dur
+    let track_dur_movie = timing.track_dur
     let trak_start = mp4_begin_box(mut out, MP4_TRAK)
     // `tkhd`: enabled (1) | in_movie (2)
     let tk_flags: u32 = if s.is_default { 3 } else { 2 }
@@ -780,59 +854,36 @@ priv fn mp4_write_trak(
     out.push_u32_be(tk_h << 16)
     mp4_end_box(mut out, tkhd_start)?
 
-    // `edts`/`elst` when first sample has negative DTS (priming/B-frame shift) or positive start delay.
-    if !fragmented && !track.samples.is_empty() {
-        let first_dts = track.samples[0].dts
-        if first_dts < 0 {
-            if first_dts == MP4_I64_MIN { fail .LimitExceeded }
-            let media_time = (-first_dts).to_u64()
-            let seg_dur = track_dur_movie
-            let edts_start = mp4_begin_box(mut out, MP4_EDTS)
-            let v1 = seg_dur > std.u32.MAX.to_u64() || media_time > MP4_I32_MAX_I64.to_u64()
-            let elst_start = mp4_begin_full_box(mut out, MP4_ELST, if v1 { 1 } else { 0 }, 0)
-            out.push_u32_be(1)
+    // A delayed track has an empty edit followed by the visible media edit.
+    if timing.edit {
+        let edts_start = mp4_begin_box(mut out, MP4_EDTS)
+        let v1 = timing.delay > std.u32.MAX.to_u64()
+            || timing.segment > std.u32.MAX.to_u64()
+            || timing.media_time > MP4_I32_MAX_I64.to_u64()
+        let elst_start = mp4_begin_full_box(mut out, MP4_ELST, if v1 { 1 } else { 0 }, 0)
+        out.push_u32_be(if timing.delay > 0 { 2 } else { 1 })
+        if timing.delay > 0 {
             if v1 {
-                out.push_u64_be(seg_dur)
-                out.push_u64_be(media_time)
+                out.push_u64_be(timing.delay)
+                out.push_u64_be(std.u64.MAX) // -1
             } else {
-                out.push_u32_be(seg_dur.to_u32())
-                out.push_u32_be(media_time.to_u32())
+                out.push_u32_be(timing.delay.to_u32())
+                out.push_u32_be(0xFFFF_FFFF) // -1
             }
-            out.push_u16_be(1) // media_rate_integer
-            out.push_u16_be(0) // media_rate_fraction
-            mp4_end_box(mut out, elst_start)?
-            mp4_end_box(mut out, edts_start)?
-        } else if first_dts > 0 {
-            let delay_m = media.core.rescale_ts(first_dts, ttb, mtb, .NearHalfUp)?
-            if delay_m > 0 {
-                let delay_u = delay_m.to_u64()
-                let edts_start = mp4_begin_box(mut out, MP4_EDTS)
-                let v1 = delay_u > std.u32.MAX.to_u64() || track_dur_movie > std.u32.MAX.to_u64()
-                let elst_start = mp4_begin_full_box(mut out, MP4_ELST, if v1 { 1 } else { 0 }, 0)
-                out.push_u32_be(2)
-                if v1 {
-                    out.push_u64_be(delay_u)
-                    out.push_u64_be(std.u64.MAX) // -1
-                    out.push_u16_be(1)
-                    out.push_u16_be(0)
-                    out.push_u64_be(track_dur_movie)
-                    out.push_u64_be(0)
-                    out.push_u16_be(1)
-                    out.push_u16_be(0)
-                } else {
-                    out.push_u32_be(delay_u.to_u32())
-                    out.push_u32_be(0xFFFF_FFFF) // -1
-                    out.push_u16_be(1)
-                    out.push_u16_be(0)
-                    out.push_u32_be(track_dur_movie.to_u32())
-                    out.push_u32_be(0)
-                    out.push_u16_be(1)
-                    out.push_u16_be(0)
-                }
-                mp4_end_box(mut out, elst_start)?
-                mp4_end_box(mut out, edts_start)?
-            }
+            out.push_u16_be(1)
+            out.push_u16_be(0)
         }
+        if v1 {
+            out.push_u64_be(timing.segment)
+            out.push_u64_be(timing.media_time)
+        } else {
+            out.push_u32_be(timing.segment.to_u32())
+            out.push_u32_be(timing.media_time.to_u32())
+        }
+        out.push_u16_be(1) // media_rate_integer
+        out.push_u16_be(0) // media_rate_fraction
+        mp4_end_box(mut out, elst_start)?
+        mp4_end_box(mut out, edts_start)?
     }
 
     // `mdia`
@@ -912,6 +963,22 @@ priv fn mp4_write_trak(
         mp4_write_empty_sample_tables(mut out)?
     } else {
         mp4_write_sample_tables(mut out, track.samples, chunk_offset_base, use_co64)?
+        if timing.audio_roll {
+            // ISO/IEC 14496-12 audio pre-roll sample group (`roll`, distance = -1) for primed AAC.
+            let sgpd_start = mp4_begin_full_box(mut out, MP4_SGPD, 1, 0)
+            out.push_u32_be(MP4_ROLL)
+            out.push_u32_be(2) // default_length
+            out.push_u32_be(1) // entry_count
+            out.push_u16_be(0xFFFFu16) // roll_distance = -1
+            mp4_end_box(mut out, sgpd_start)?
+
+            let sbgp_start = mp4_begin_full_box(mut out, MP4_SBGP, 0, 0)
+            out.push_u32_be(MP4_ROLL)
+            out.push_u32_be(1) // entry_count
+            out.push_u32_be(track.samples.len().to_u32())
+            out.push_u32_be(1) // group_description_index
+            mp4_end_box(mut out, sbgp_start)?
+        }
     }
     mp4_end_box(mut out, stbl_start)?
     mp4_end_box(mut out, minf_start)?

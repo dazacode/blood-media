@@ -218,7 +218,7 @@ test "hls segmenter: ts live rolling window, dump_extra, discontinuity, expiry" 
     // Segment 10 (t=1.0s..3.0s): IDR carries SPS/PPS.
     let b0 = seg.push_packet(hls_test_pkt(0, 90_000, false, hls_test_annexb_join([sps, pps, idr.clone()])))?
     assert b0.files.is_empty()
-    let _ = seg.push_packet(hls_test_pkt(1, 90_000, true, adts))?
+    let _ = seg.push_packet(hls_test_pkt(1, 90_000, true, adts.clone()))?
     let _ = seg.push_packet(hls_test_pkt(0, 180_000, false, hls_test_annexb_join([p_slice])))?
 
     // Segment 11 opens at t=3.0s WITHOUT inline SPS/PPS -> closes seg 10, injects SPS/PPS into seg 11.
@@ -251,9 +251,31 @@ test "hls segmenter: ts live rolling window, dump_extra, discontinuity, expiry" 
     assert mpl.variants[0].resolution == .Some(HlsResolution { width: 1280, height: 720 })
 
     // Emit seg 11, seg 12, seg 13 to exercise rolling window (list_size=2) and delete_threshold=1.
+    let _ = seg.push_packet(hls_test_pkt(1, 270_000, true, adts))?
     let b2 = seg.push_packet(hls_test_pkt(0, 450_000, true, hls_test_annexb_join([idr.clone()])))?
     assert b2.files[0].filename == "seg_11.ts"
     assert b2.expired.is_empty()
+
+    // A strict player can discard the last PES if the next segment resets its PID.
+    let pids: Vec<u16> = [0, 0x1000, 0x0100, 0x0101]
+    let files = [b1.files[0].data.clone(), b2.files[0].data.clone()]
+    for pid in pids {
+        let next_cc: u8 = 0
+        for file in files {
+            let seen = false
+            let offset: u64 = 0
+            while offset < file.len() {
+                let hdr = mpegts_parse_packet_header(file, offset)?
+                if hdr.pid == pid && hdr.has_payload() {
+                    assert hdr.continuity_counter == next_cc
+                    next_cc = (next_cc + 1) & 0x0F
+                    seen = true
+                }
+                offset += MPEGTS_PACKET_SIZE
+            }
+            assert seen
+        }
+    }
 
     // Verify SPS and PPS were injected into seg_11.ts even though the input packet lacked them!
     let ts_d1 = MpegTsDemuxer.from_bytes(b2.files[0].data, DemuxOptions { limits: lim.clone() })?
@@ -401,6 +423,64 @@ test "hls segmenter: fmp4 HEVC HDR10 + multi-frame ADTS AAC preserves hvc1, colr
     assert a_count == 2
 }
 
+test "hls segmenter: reject overflowing fMP4 timestamps on either side of the origin" {
+    assert hls_shift_timestamp(126_000, -126_000)? == 0
+    assert hls_shift_timestamp(-1_800, 126_000)? == 124_200
+    assert (try hls_shift_timestamp(std.i64.MIN, -1)) is .Err(.LimitExceeded)
+    assert (try hls_shift_timestamp(std.i64.MAX, 1)) is .Err(.LimitExceeded)
+}
+
+test "hls segmenter: HEVC EVENT catches up at 15 seconds and keeps one decode origin" {
+    let lim = media.core.Limits.default()
+    let vps: Vec<u8> = [0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x96, 0x95, 0x98, 0x09]
+    let sps = hls_test_hevc_hdr10_sps()?
+    let pps: Vec<u8> = [0x44, 0x01, 0xC1, 0x72, 0xB4, 0x62, 0x40]
+    let idr: Vec<u8> = [0x26, 0x01, 0xAF, 0x08, 0x40, 0x22]
+    let key = hls_test_annexb_join([idr.clone()])
+    // A muxed recording can list the audio stream first. Its relative
+    // offset and the video cut clock must be independent of stream order.
+    for vi in [0u32, 1u32] {
+        let ai = 1u32 - vi
+        let info = Info.new(.MpegTs, "mpegts", "video/mp2t")
+        for index in [0u32, 1u32] {
+            if index == vi {
+                info.streams.push(StreamBuilder.new(index, .Video, .Hevc).with_time_base(MPEGTS_TIME_BASE).finish())
+            } else {
+                info.streams.push(StreamBuilder.new(index, .Audio, .Aac).with_time_base(MPEGTS_TIME_BASE).finish())
+            }
+        }
+        let seg = HlsSegmenter.new(info, HlsSegmenterConfig {
+            format: .Fmp4
+            mode: .Event
+            target_duration: 6
+            list_size: 0
+            limits: lim.clone()
+        })?
+        let _ = seg.push_packet(hls_test_pkt(vi, 126_000, true, hls_test_annexb_join([vps.clone(), sps.clone(), pps.clone(), idr.clone()])))?
+        let _ = seg.push_packet(hls_test_pkt(ai, 127_800, true, hls_test_adts_frame([0x21, 0x10, 0x04, 0x60])?))?
+        let early = seg.push_packet(hls_test_pkt(vi, 576_000, true, key.clone()))?
+        assert early.files.is_empty()
+        let first = seg.push_packet(hls_test_pkt(vi, 1_026_000, true, key.clone()))?
+        assert first.files[1].kind is .MediaSegment
+        let second = seg.push_packet(hls_test_pkt(vi, 1_476_000, true, key.clone()))?
+        assert !second.files.is_empty()
+        assert second.files[0].kind is .MediaSegment
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(first.files[0].data)
+        bytes.push_bytes(first.files[1].data)
+        bytes.push_bytes(second.files[0].data)
+        let demux = Mp4Demuxer.from_bytes(std.bytes.Bytes.into_vec(move bytes), DemuxOptions { limits: lim.clone() })?
+        let times: Vec<i64> = []
+        let audio: Option<i64> = .None
+        while demux.read_packet()? is .Some(p) {
+            let t = media.core.rescale_ts(p.timing.dts ?? -1, p.timing.time_base, MPEGTS_TIME_BASE, .NearHalfUp)?
+            if p.stream_index == vi { times.push(t) } else { audio = .Some(t) }
+        }
+        assert times == [0, 450_000, 900_000]
+        assert audio == .Some(1_800)
+    }
+}
+
 test "hls segmenter: multi-audio master playlist helper" {
     let lim = media.core.Limits.default()
     let info = Info.new(.MpegTs, "mpegts", "video/mp2t")
@@ -473,5 +553,32 @@ test "hls segment filenames honor decimal width, suffix and empty prefix" {
     assert hls_expand_segment_name("seg_%02d.ts", 123)? == "seg_123.ts"
     for invalid in ["static.ts", "%", "%s", "%0d", "%d-%d.ts", "%09999d"] {
         assert (try hls_expand_segment_name(invalid, 1)) is .Err(.InvalidArgument)
+    }
+}
+
+test "hls SWAR annexb scan handles all alignments, trailing zeros, and single-pass video inspect" {
+    let lim = media.core.Limits.default()
+    // Build an Annex-B buffer with non-zero runs of lengths 0..17 ahead of 3-byte and 4-byte start codes.
+    for pad in 0u64..18u64 {
+        let buf = std.bytes.Bytes.new()
+        buf.push_bytes([0u8, 0u8, 0u8, 1u8, 0x67u8, 0x64u8, 0x00u8, 0x1Fu8])
+        for k in 0u64..pad {
+            buf.push_byte(((k % 250u64) + 1u64).to_u8())
+        }
+        buf.push_bytes([0u8, 0u8, 1u8, 0x68u8, 0xEEu8, 0x3Cu8, 0x80u8])
+        for k in 0u64..(pad + 9u64) {
+            buf.push_byte(((k % 250u64) + 2u64).to_u8())
+        }
+        buf.push_bytes([0u8, 0u8, 0u8, 1u8, 0x65u8, 0x88u8, 0x84u8])
+        let raw = std.bytes.Bytes.into_vec(move buf)
+        let spans = hls_scan_annexb(raw.view_of(), lim)?
+        assert spans.len() == 3
+        assert spans[0].start_code_len == 4 && raw[spans[0].start] == 0x67u8
+        assert spans[1].start_code_len == 3 && raw[spans[1].start] == 0x68u8
+        assert spans[2].start_code_len == 4 && raw[spans[2].start] == 0x65u8
+        let vc = HlsVideoParamCache { codec: .H264 }
+        let (changed, is_key) = hls_inspect_video_packet(mut vc, raw.view_of(), false, lim)?
+        assert !changed && is_key && vc.ready
+        assert vc.sps.len() == 4u64 + pad && vc.pps.len() == 4u64 + pad + 9u64
     }
 }

@@ -78,6 +78,22 @@ test "transcode: a still image starts at the keyframe and matches a full decode"
     })) is .Err(.NotFound)
 }
 
+test "transcode: both still offsets are relative to a nonzero transport clock" {
+    let info = media.container.Info.new(.MpegTs, "mpegts", "video/mp2t")
+    info.start_time_us = .Some(1_480_000)
+    let src = InputSpec { data: [], duration_us: .Some(1_000_000) }
+    let output_seek = tc_still_scan(src, info, 0, .Some(400_000))?
+    assert output_seek.fast && output_seek.target_us == 1_880_000
+    assert output_seek.end_us == .Some(2_480_000)
+    src.start_time_us = .Some(250_000)
+    let combined = tc_still_scan(src, info, 0, .Some(150_000))?
+    assert combined.target_us == output_seek.target_us && combined.shift_us == 1_730_000
+    assert combined.end_us == .Some(2_730_000)
+    src.start_time_us = .Some(0)
+    let beginning = tc_still_scan(src, info, 0, .None)?
+    assert !beginning.fast && beginning.end_us == .Some(2_480_000)
+}
+
 priv fn tct_still_at(move data: Vec<u8>, at: i64) -> (Vec<u8>, TranscodeStats) fails { media.core.Error } {
     transcode(TranscodeConfig {
         inputs: [InputSpec { data: move data }]

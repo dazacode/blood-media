@@ -1266,14 +1266,14 @@ priv struct TcStillScan {
     priv fast: bool
 }
 
-/// Presentation time where the input begins. Input `-ss` and `-t` count from here, because an MPEG-TS
+/// Presentation time where the input begins. Both seek offsets count from here, because an MPEG-TS
 /// recording starts at an arbitrary clock value.
 priv fn tc_input_origin_us(info: media.container.Info) -> i64 fails { media.core.Error } {
     if info.start_time_us is .Some(v) { return tc_max_i64(v, 0) }
     let first: Option<i64> = .None
     for st in info.streams {
         if !(st.kind is .Video | .Audio) { continue }
-        let us = tc_ts_us_opt(st.start_time, st.time_base, TC_TB_US)? ?? 0
+        let .Some(us) = tc_ts_us_opt(st.start_time, st.time_base, TC_TB_US)? else { continue }
         if first is .Some(f) && f <= us { continue }
         first = .Some(us)
     }
@@ -1282,17 +1282,18 @@ priv fn tc_input_origin_us(info: media.container.Info) -> i64 fails { media.core
 
 priv fn tc_still_scan(input: InputSpec, info: media.container.Info, stream_index: u32, ss_out: Option<i64>) -> TcStillScan fails { media.core.Error } {
     let origin = tc_input_origin_us(info)?
-    let ss_in = if input.start_time_us is .Some(ss) && ss > 0 { tc_sat_add_i64(origin, ss) } else { 0 }
-    let target_us = tc_sat_add_i64(ss_in, tc_max_i64(ss_out ?? 0, 0))
+    let ss_in = tc_max_i64(input.start_time_us ?? 0, 0)
+    let ss_total = tc_sat_add_i64(ss_in, tc_max_i64(ss_out ?? 0, 0))
+    let start_us = tc_sat_add_i64(origin, ss_in)
     TcStillScan {
         stream_index
-        shift_us: ss_in
-        target_us
+        shift_us: if ss_in > 0 { start_us } else { 0 }
+        target_us: if ss_total > 0 { tc_sat_add_i64(origin, ss_total) } else { 0 }
         end_us: match input.duration_us {
-            .Some(d) => .Some(tc_sat_add_i64(if ss_in > 0 { ss_in } else { origin }, tc_max_i64(d, 0)))
+            .Some(d) => .Some(tc_sat_add_i64(start_us, tc_max_i64(d, 0)))
             .None => .None
         }
-        fast: target_us > 0
+        fast: ss_total > 0
     }
 }
 

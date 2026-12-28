@@ -2,11 +2,14 @@
 /// `.FilmGrainAv1` / `.FilmGrainAfgs1` frame `SideData`, backed by an 8-slot `Afgs1State` cache.
 namespace media.filter
 
-/// Configuration for `filmgrain` (6 bytes, `<= 64`).
+/// Configuration for `filmgrain`.
 @derive(Copy, Eq, Show)
 pub struct FilmGrainOptions {
     /// When `false`, validates and passes the frame through without synthesizing or stripping grain.
     pub apply: bool = true
+    /// Add deterministic AV1 luma grain only when the source has no grain
+    /// instructions. Zero preserves the normal metadata-driven behavior.
+    pub strength: u8 = 0
     /// When `true` and grain is synthesized, strips `.FilmGrainAv1`, `.FilmGrainAfgs1`, and
     /// AFGS1 `.ItuTT35` entries from the output frame's `side_data`.
     pub strip: bool = true
@@ -17,10 +20,11 @@ pub struct FilmGrainOptions {
 /// Stateful film grain synthesizer maintaining the 8-slot AFGS1 parameter cache (`0..=7`).
 pub struct FilmGrainState {
     pub options: FilmGrainOptions
+    priv index: u32 = 0
     pub afgs1: media.hdr.Afgs1State
 }
 
-/// Parses `filmgrain` filter arguments (`apply=true|false`, `strip=true|false`, `seed=<u16>`).
+/// Parses `filmgrain` filter arguments (`apply=true|false`, `strip=true|false`, `seed=<u16>`, `strength=<u8>`).
 pub fn parse_filmgrain_args(args: [Arg]) -> FilmGrainOptions fails { media.core.Error } {
     let opts = FilmGrainOptions {}
     for arg in args {
@@ -29,6 +33,7 @@ pub fn parse_filmgrain_args(args: [Arg]) -> FilmGrainOptions fails { media.core.
             .Some(k) => match k {
                 "apply" => opts.apply = parse_bool(arg.value)?
                 "strip" => opts.strip = parse_bool(arg.value)?
+                "strength" => opts.strength = fv2_parse_u8(arg.value)?
                 "seed" => opts.seed = .Some(fv2_parse_u16(arg.value)?)
                 _ => fail .InvalidArgument
             }
@@ -111,6 +116,21 @@ pub fn FilmGrainState.process(
     let afgs_idx = fv2_find_side_data_index(frame.side_data, .FilmGrainAfgs1)
     let av1_idx = fv2_find_side_data_index(frame.side_data, .FilmGrainAv1)
     if afgs_idx.is_none() && av1_idx.is_none() {
+        let k = state.options.strength
+        if k != 0 {
+            // Constant luma scaling and no spatial AR correlation. Vary the
+            // AV1 seed per displayed frame to avoid a stationary noise plate.
+            let base = state.options.seed.unwrap_or(1)
+            let seed = ((base.to_u32() + 40503 * state.index) % 65536).to_u16()
+            let params = media.hdr.Av1FilmGrain {
+                apply_grain: true, grain_seed: seed
+                point_y_value: [0, 255], point_y_scaling: [k, k]
+                overlap_flag: true, clip_to_restricted_range: frame.color.range == .Limited
+            }
+            let out = media.hdr.synthesize_av1_grain_frame(frame, params, limits)?
+            state.index = (state.index + 1) % 65536
+            return move out
+        }
         return fv2_clone_packed_frame(frame, lay, limits)?
     }
 

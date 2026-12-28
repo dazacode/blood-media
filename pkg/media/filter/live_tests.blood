@@ -60,3 +60,18 @@ test "live graph rejects hidden lookahead, duplicate pads and over-budget delaye
     assert !queue.process(1, [.Video(live_gray(10, 10, 3, 2))])?
     assert queue.drain()? && queue.output_tick() == .Some(1)
 }
+
+test "live grade edits use filter instance names, preserve the delay queue and roll back a truncated cube" {
+    let lim = media.core.Limits.strict()
+    let g = LiveGraph.new("[a]lut1d@cam=data='LUT_1D_SIZE 2\n0 0 0\n1 1 1\n'[out]", 1, lim)?
+    assert !g.process(0, [.Video(live_rgba())])?
+    assert (try g.set_lut1d("wrong", "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n")).is_err()
+    g.set_lut1d("cam", "LUT_1D_SIZE 2\n1 1 1\n0 0 0\n")?
+    assert (try g.set_lut1d("cam", "LUT_1D_SIZE 705\n0 0 0\n")).is_err()
+    assert g.process(1, [.Video(live_rgba())])?
+    let .Some(.Video(a)) = g.output(0) else { assert false; return }
+    assert a.planes[0][0] == 0
+    assert g.drain()?
+    let .Some(.Video(b)) = g.output(0) else { assert false; return }
+    assert b.planes[0][0] == 255
+}

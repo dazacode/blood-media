@@ -122,7 +122,9 @@ priv fn live_blend_block(
             let py = fv2_clamp_coord(y.to_i64() + dy, ph)
             for x in (left / sx)..std.num.min((left + 16) / sx, pw) {
                 let px = fv2_clamp_coord(x.to_i64() + dx, pw)
-                for k in 0u64..(size / bps) {
+                // Packed gray/alpha has only one color sample per pixel.
+                let samples = if p == 0 { 1u64 } else { size / bps }
+                for k in 0u64..samples {
                     let at = y * cur.strides[p] + x * size + k * bps
                     let ref_at = py * prev.strides[p] + px * size + k * bps
                     let now = fv_read_sample_u16(cur.planes[p], at, lay).to_i64()

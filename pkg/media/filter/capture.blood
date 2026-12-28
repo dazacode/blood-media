@@ -1,0 +1,41 @@
+/// Capture callback adapter. The host chooses its threads and channel depths.
+/// This service-free worker can run on a scoped task or a dedicated host thread.
+namespace media.filter
+
+pub struct CaptureTick {
+    pub tick: u64
+    pub frames: Vec<media.core.Frame>
+}
+
+priv fn live_publish(
+    mut graph: LiveGraph, output: std.sync.Channel<CaptureTick>,
+) -> bool fails { media.core.Error } {
+    let .Some(tick) = graph.output_tick() else { fail .InvalidArgument }
+    let batch = CaptureTick { tick, frames: graph.take() }
+    output.send(move batch).is_ok()
+}
+
+/// Receive in producer order. Capture callbacks can use try_send to hand off
+/// one owned YUV frame per tick without waiting for history or output. A
+/// full input channel returns the rejected tick to its caller. Delivery blocks
+/// only this worker. Close the input for a clean drain, or the output to
+/// cancel delivery. The owner releases both channels after joining the worker.
+pub fn run_capture(
+    move graph: LiveGraph, input: std.sync.Channel<CaptureTick>, output: std.sync.Channel<CaptureTick>,
+) -> u64 fails { media.core.Error } {
+    defer std.sync.Channel.close(input)
+    defer std.sync.Channel.close(output)
+    let emitted = 0u64
+    loop {
+        let job = try { input.recv()? } catch { std.sync.ChannelClosed => break }
+        if graph.process(job.tick, move job.frames)? {
+            if !live_publish(mut graph, output)? { return emitted }
+            emitted += 1
+        }
+    }
+    while graph.drain()? {
+        if !live_publish(mut graph, output)? { break }
+        emitted += 1
+    }
+    emitted
+}

@@ -45,7 +45,7 @@ pub fn apply_clarity(
     let w = frame.width.to_u64()
     let h = frame.height.to_u64()
     let stride = frame.strides[0]
-    let b = lay.bytes_per_sample.to_u64()
+    let (_, _, b) = fv_plane_dims(lay, w, h, 0)
     let (lo, hi) = live_clamp_range(frame, lay)
     let threshold = options.peak.to_i64() << (lay.bit_depth - 8).to_i64()
     let gain = std.f64.round(options.amount * 1024.0).to_i64()
@@ -112,7 +112,7 @@ pub fn Fir15x9.apply(
     let out = fv2_clone_packed_frame(frame, lay, limits)?
     let w = frame.width.to_u64()
     let h = frame.height.to_u64()
-    let b = lay.bytes_per_sample.to_u64()
+    let (_, _, b) = fv_plane_dims(lay, w, h, 0)
     let max_code = fv2_max_sample(lay.bit_depth)
     for y in 0u64..h {
         for x in 0u64..w {

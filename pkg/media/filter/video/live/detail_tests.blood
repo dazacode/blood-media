@@ -108,3 +108,73 @@ test "live motion field rejects truncated grids without changing history and use
     assert filtered.planes[0][0] < 88 && filtered.planes[0][1] < 218
     assert filtered.timing.pts == .Some(1)
 }
+
+test "direct camera filters cover every live integer YUV layout and leave source alpha alone" {
+    let limits = media.core.Limits.strict()
+    let formats: Vec<media.core.PixelFormat> = [
+        .Yuv420p, .Yuv422p, .Yuv444p, .Yuva420p, .Yuva422p, .Yuva444p,
+        .Yuv420p10Le, .Yuv422p10Le, .Yuv444p10Le, .Yuva420p10Le, .Yuva422p10Le, .Yuva444p10Le,
+        .Yuv420p12Le, .Yuv422p12Le, .Yuv444p12Le, .Yuva420p12Le, .Yuva422p12Le, .Yuva444p12Le,
+        .Yuv420p14Le, .Yuv420p16Le, .Yuv422p16Le, .Yuv444p16Le, .Yuva444p16Le,
+        .Nv12, .Nv21, .P010Le, .P012Le, .P016Le,
+    ]
+    let taps = Vec.filled(135, 0i16)
+    taps[67] = 4096
+    let kernel = Fir15x9.new(taps, limits)?
+    for fmt in formats {
+        let lay = fv_pixel_layout(fmt)?
+        let f = live_gray(17, 11, 0, 0)
+        f.format = fmt
+        f.color = media.core.ColorDescriptor.bt709()
+        f.strides.clear()
+        f.planes.clear()
+        for i in 0u64..lay.planes.to_u64() {
+            let (w, h, b) = fv_plane_dims(lay, 17, 11, i.to_u8())
+            let line = w * b
+            let data = Vec.zeroed_u8(line * h)
+            let sample = (96u16 << (lay.bit_depth - 8).to_u16())
+            for j in 0u64..(data.len() / lay.bytes_per_sample.to_u64()) {
+                fv_write_sample_u16(mut data, j * lay.bytes_per_sample.to_u64(), sample, lay)
+            }
+            f.planes.push(move data)
+            f.strides.push(line)
+        }
+        let state = TemporalState.new(TemporalOptions {})?
+        let a = state.process(f.clone(), limits)?
+        f.timing.pts = .Some(1)
+        let b = state.process(move f, limits)?
+        let c = apply_clarity(b, ClarityOptions { flip: true, peak: 8 }, limits)?
+        let d = kernel.apply(c, limits)?
+        assert d.format == fmt && d.planes == a.planes && d.timing.pts == .Some(1)
+        assert d.side_data[0].data == [7, 8]
+    }
+}
+
+test "packed luma filters step past alpha and never denoise a changing matte" {
+    let lim = media.core.Limits.strict()
+    let f = live_gray(3, 1, 0, 0)
+    f.format = .Ya8
+    f.strides = [8]
+    f.planes = [[50, 11, 90, 23, 130, 31, 0, 0]]
+    let state = TemporalState.new(TemporalOptions {})?
+    let _ = state.process(f.clone(), lim)?
+    f.timing.pts = .Some(1)
+    f.planes[0][1] = 18
+    let v = state.process(move f, lim)?
+    let out = apply_clarity(v, ClarityOptions { amount: 0.0, flip: true }, lim)?
+    assert out.planes[0] == [130, 31, 90, 23, 50, 18]
+}
+
+test "explicit AV1 grain on untagged camera frames is repeatable per stream and changes each tick" {
+    let limits = media.core.Limits.strict()
+    let input = live_gray(64, 32, 128, 2)
+    let opts = parse_filmgrain_args([Arg { key: .Some("strength"), value: "20" }])?
+    let state = FilmGrainState.new(opts)
+    let first = state.process(input, limits)?
+    let next = state.process(input, limits)?
+    assert first.planes[0] != input.planes[0] && next.planes[0] != first.planes[0]
+    assert first.planes == apply_filmgrain(input, opts, limits)?.planes
+    assert input.planes == apply_filmgrain(input, FilmGrainOptions {}, limits)?.planes
+    assert first.timing == input.timing && first.side_data[0].data == [7, 8]
+    assert (try parse_filmgrain_args([Arg { key: .Some("strength"), value: "256" }])).is_err()
+}

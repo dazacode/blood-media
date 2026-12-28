@@ -27,7 +27,8 @@ priv fn live_history_compatible(cur: media.core.VideoFrame, prev: media.core.Vid
 
 // The analysis grid is always in 8-bit code units, irrespective of the input depth.
 priv fn live_sample(frame: media.core.VideoFrame, lay: FvLayout, x: u64, y: u64) -> u8 {
-    let at = y * frame.strides[0] + x * lay.bytes_per_sample.to_u64()
+    let (_, _, step) = fv_plane_dims(lay, frame.width.to_u64(), frame.height.to_u64(), 0)
+    let at = y * frame.strides[0] + x * step
     let raw = fv_read_sample_u16(frame.planes[0], at, lay)
     (std.num.min(raw, fv2_max_sample(lay.bit_depth)) >> (lay.bit_depth - 8).to_u16()).to_u8()
 }

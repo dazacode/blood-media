@@ -116,6 +116,24 @@ priv fn live_advance(mut graph: LiveGraph) -> bool {
     true
 }
 
+/// Change a labeled 1D curve between ticks. Identify the filter by the
+/// instance in the graph spec, e.g. lut1d@camera. Delay-queued frames retain
+/// the old grade. Initialize the node with its first frame before editing.
+pub fn LiveGraph.set_lut1d(
+    mut graph: LiveGraph, instance: str, data: str,
+) fails { media.core.Error } {
+    if graph.ended || graph.failed || instance.is_empty() { fail .InvalidArgument }
+    let id: Option<u32> = .None
+    for node in graph.executor.nodes {
+        if node.label == instance && node.filter_name == "lut1d" {
+            if id.is_some() { fail .InvalidArgument }
+            id = .Some(node.node_id)
+        }
+    }
+    let .Some(index) = id else { fail .InvalidArgument }
+    graph.handler.set_lut1d(index, data, graph.executor.limits)?
+}
+
 /// Process a strictly increasing source tick. False means the configured
 /// delay is still filling. Reset after a discontinuity or processing error.
 pub fn LiveGraph.process(

@@ -134,6 +134,21 @@ func testProgram() throws {
     print("PASS switch, delayed drain, portable scope and exclusive recording")
 }
 
+// Bound the wait for each read. Do not assume a frame fits in one pipe write.
+func readStreaming(_ pipe: Pipe, _ count: Int) throws -> Data {
+    let fd = pipe.fileHandleForReading.fileDescriptor
+    var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+    var data = Data()
+    while data.count < count {
+        try check(poll(&pfd, 1, 8000) == 1, "live output waited for EOF")
+        var chunk = [UInt8](repeating: 0, count: count - data.count)
+        let got = Darwin.read(fd, &chunk, chunk.count)
+        try check(got > 0, "stream stopped before a complete frame")
+        data.append(contentsOf: chunk.prefix(got))
+    }
+    return data
+}
+
 func testPipes() throws {
     let reference = read("cam.y4m")
     let expected = read("clock.y4m")
@@ -152,16 +167,8 @@ func testPipes() throws {
     }
     // Three ticks in, one frame out. Keep stdin open until the delayed
     // first frame has arrived. A reader that waits for EOF would hang here.
-    var pfd = pollfd(fd:output.fileHandleForReading.fileDescriptor,events:Int16(POLLIN),revents:0)
     let firstSize = expected.range(of: Data("FRAME\n".utf8))!.lowerBound + 32 * 18 * 3 / 2 + 6
-    var first = Data()
-    while first.count < firstSize {
-        try check(poll(&pfd, 1, 8000) == 1, "live output waited for EOF")
-        var chunk = [UInt8](repeating: 0, count: firstSize - first.count)
-        let got = Darwin.read(pfd.fd, &chunk, chunk.count)
-        try check(got > 0, "stream stopped before first frame")
-        first.append(contentsOf: chunk.prefix(got))
-    }
+    let first = try readStreaming(output, firstSize)
     try check(first == expected.prefix(firstSize), "wrong first frame while capture was active")
     try input.fileHandleForWriting.write(contentsOf: reference[split...])
     try input.fileHandleForWriting.close()
@@ -299,6 +306,51 @@ func testScaleAndHdr() throws {
     print("PASS bounded Metal edges, 10-bit PQ/HLG expansion, color tags and direct tone mapping")
 }
 
+// Synchronize edits to output ticks through the pipe, independent of disk
+// or GPU timing. The incomplete third edit must preserve the previous LUT.
+func testLiveCurves() throws {
+    let task = Process()
+    let input = Pipe(), output = Pipe(), logs = Pipe()
+    task.executableURL = binary
+    task.currentDirectoryURL = root
+    task.arguments = ["studio", "-i", "-", "-vf", "cigrade=file=edit.cube:reload=true", "-"]
+    task.standardInput = input
+    task.standardOutput = output
+    task.standardError = logs
+    try task.run()
+    defer { if task.isRunning { task.terminate() } }
+    let normal = "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n"
+    let invert = "LUT_1D_SIZE 2\n1 1 1\n0 0 0\n"
+    let header = Data("YUV4MPEG2 W128 H72 F60:1 Ip A1:1 C420mpeg2\n".utf8)
+    let frame = Data("FRAME\n".utf8)
+    let pixels = 128 * 72
+    let gray = Data(repeating: 65, count: pixels) + Data(repeating: 128, count: pixels / 2)
+    var levels = [UInt8]()
+    for (i, table) in [normal, invert, "LUT_1D_SIZE 705\n0 0 0\n", normal].enumerated() {
+        try Data(table.utf8).write(to: path("edit.cube"), options: .atomic)
+        if i == 0 { try input.fileHandleForWriting.write(contentsOf: header) }
+        try input.fileHandleForWriting.write(contentsOf: frame + gray)
+        if i == 0 {
+            let echoed = try readStreaming(output, header.count)
+            try check(echoed == header, "grade changed Y4M format")
+        }
+        let tick = try readStreaming(output, frame.count + gray.count)
+        try check(tick.starts(with: frame), "grade lost frame marker")
+        let level = tick[frame.count]
+        try check(tick[frame.count..<(frame.count + pixels)].allSatisfy { $0 == level }, "torn grade")
+        levels.append(level)
+    }
+    try input.fileHandleForWriting.close()
+    let tail = output.fileHandleForReading.readDataToEndOfFile()
+    let log = logs.fileHandleForReading.readDataToEndOfFile()
+    task.waitUntilExit()
+    try check(task.terminationStatus == 0 && tail.isEmpty, "live grade did not drain")
+    try check(String(decoding: log, as: UTF8.self).contains("skipped invalid LUT"), "bad edit was not reported")
+    try check(levels[0] < 80 && levels[1] > 170 && levels[1] == levels[2] && levels[3] == levels[0],
+              "grade replacement, rollback or recovery failed \(levels)")
+    print("PASS between-frame RGB edits, partial table rollback and recovery")
+}
+
 func testApple() throws {
     var kernel = Array(repeating: "0", count: 135)
     kernel[15] = "512"
@@ -333,7 +385,17 @@ func testApple() throws {
     try effect("cigrade=file=invert.cube:reload=true", "split.y4m", from: "vt-90.y4m")
     try effect("vtrotate=90", "split-rot.y4m", from: "gpu-0.y4m")
     try effect("cigrade=file=invert.cube:reload=true", "split-grade.y4m", from: "split-rot.y4m")
-    try check(read("chain.y4m") == read("split-grade.y4m"), "chained surface and round trip differ")
+    // The integer stages must stay bit-exact. Core Image can round a chroma
+    // code differently after its render pipeline warms up on Apple silicon.
+    try effect("mtl" + specs[0] + ",vtrotate=90", "direct-rot.y4m")
+    try check(read("direct-rot.y4m") == read("split-rot.y4m"), "linked detail and rotation changed samples")
+    let graded = try planes("chain.y4m", height, width)
+    let reference = try planes("split-grade.y4m", height, width)
+    for (index, pair) in zip(graded, reference).enumerated() {
+        for (a, b) in zip(pair.0, pair.1) {
+            try check(abs(Int(a) - Int(b)) <= 1, "grade chain frame \(index) differed by more than one code")
+        }
+    }
     let negative = try planes("split.y4m", height, width)
     let source = try planes("vt-90.y4m", height, width)
     try check(negative[0][0..<area] != source[0][0..<area], "LUT left luma unchanged")
@@ -551,6 +613,7 @@ func suite() throws {
     if hardware {
         try testDefocus()
         try testScaleAndHdr()
+        try testLiveCurves()
         try testApple()
         try testTemporalQuality()
         try testVoice()

@@ -409,6 +409,60 @@ func testApple() throws {
     print("PASS available VideoToolbox processors")
 }
 
+// Deterministic luma noise, then two abrupt steps. A processor that
+// silently passes frames through or holds the old scene fails this test.
+func testTemporalQuality() throws {
+    let w = 1280, h = 720, pixels = w * h
+    let levels = Array(repeating:128,count:16) + Array(repeating:184,count:8) + Array(repeating:54,count:8)
+    var state: UInt64 = 159
+    func next() -> Int {
+        state = state &* 6364136223846793005 &+ 1442695040888963407
+        return Int(state >> 59)
+    }
+    var noisy = [Data]()
+    for code in levels {
+        var frame = Data(repeating:128,count:pixels * 3 / 2)
+        for i in 0..<pixels {
+            frame[i] = UInt8(code + next() + next() - 31)
+        }
+        noisy.append(frame)
+    }
+    try movie("noise.y4m", w, h, "420mpeg2", noisy)
+    func metrics<S: Collection>(_ frame:S, _ level:Int) -> (mean:Double, psnr:Double) where S.Element == UInt8 {
+        var sum:Int64 = 0, squared:Int64 = 0
+        for v in frame.prefix(pixels) {
+            let e = Int64(v) - Int64(level)
+            sum += e
+            squared += e * e
+        }
+        let mse = Double(squared) / Double(pixels)
+        return (Double(sum)/Double(pixels), 10.0 * log10(255.0 * 255.0 / max(mse, 1e-9)))
+    }
+    let baseline = zip(noisy,levels).map { metrics($0, $1) }
+    for strength in [0,70,100] {
+        let dest = "quiet-\(strength).y4m"
+        let spec = "vtdenoise=strength=\(strength)"
+        let message = try run(["studio","-i","noise.y4m","-vf",spec,dest],optional:true)
+        if message.contains("Unsupported") { return }
+        let processed = try planes(dest,w,h,count:levels.count)
+        let stats = zip(processed,levels).map { metrics($0, $1) }
+        var gain = 0.0
+        for j in 4..<16 { gain += (stats[j].psnr - baseline[j].psnr) / 12.0 }
+        for j in [16,24] {
+            try check(abs(stats[j].mean) < 2.0, "temporal history bled across a luma step")
+        }
+        if strength == 0 {
+            try check(processed.indices.allSatisfy { Data(processed[$0]) == noisy[$0] },
+                      "strength zero must be dry")
+        } else {
+            try check(gain > 0.0, "temporal processor did not reduce stationary noise")
+        }
+        let value = String(format:"%+.3f", gain)
+        print("  \(spec) mean Y-PSNR change \(value) dB on static synthetic frames 4–15")
+    }
+    print("PASS causal denoise on 720p synthetic luma and both hard cuts")
+}
+
 func testSnapshots() throws {
     let w = 3840, h = 2160
     func picture(_ code: UInt8) -> Data {
@@ -492,6 +546,7 @@ func suite() throws {
         try testDefocus()
         try testScaleAndHdr()
         try testApple()
+        try testTemporalQuality()
         try testVoice()
         try testSnapshots()
     }

@@ -101,14 +101,15 @@ For a direct Metal blur, use `mtldepth=radius=12` in place of
 on the two 4:2:0 surfaces. It protects a chroma pair if any of its four
 luma samples is in focus. The mask upload borrows no input memory after
 the call. `depth` and `person` use the portable RGB compositor, which
-also supports cutouts and heatmaps. It uses 16 background-weighted samples in blur mode. `cutout` writes `444alpha`
+also supports cutouts and heatmaps. It uses 16 background-weighted
+samples in blur mode. `cutout` writes `444alpha`
 and `heatmap` writes `444`. Portable `portrait` can generate a soft matte
 from green dominance or a source alpha channel.
 
 ### Detail, orientation and grading
 
 ```sh
-"$B" studio -i camera.y4m -vf 'mtlclarity=amount=1.125:peak=22:flip=true' focus.y4m
+"$B" studio -i camera.y4m -vf 'mtlclarity=amount=1.125:peak=22:flip=true' peaking.y4m
 "$B" studio -i camera.y4m -vf 'vtrotate=90,cigrade=file=look.cube:reload=true' graded.y4m
 "$B" studio -i sdr.y4m -vf 'mtlautohdr=transfer=pq:peak=1000:white=203' pq.y4m
 "$B" studio -i pq.y4m -vf 'citonemap=transfer=pq:peak=1000' preview.y4m
@@ -251,6 +252,14 @@ make -C apps/blood-media/tests test
 make -C apps/blood-media/tests hardware
 make -C apps/blood-media/obs test
 ```
+
+The temporal test uses 32 generated 1280×720 frames. Independent triangular
+noise is added to three uniform patches (luma levels 128, 184 and 54). For
+each of frames 4 through 15, it subtracts the input luma PSNR from the
+filtered PSNR, then averages those 12 differences. Both measurements use
+the clean level as the reference with a full-scale code of 255. A dry pass
+must preserve every Y, U and V byte. It also checks mean luma error below
+two codes on each first frame after a cut.
 
 The hardware suite compares GPU results with portable kernels, checks
 timestamp and EOF handling, verifies signal tags, decodes stills and checks
